@@ -585,6 +585,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             };
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
+            crate::stopwatch::tick(3, host.len() as u64);
+            crate::trace::note_arg("barrier", count);
         }
     }
     0
@@ -602,6 +604,7 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
+        crate::stopwatch::tick(3, 1);
     }
 }
 
@@ -673,8 +676,34 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             ensure_state(&list, dst, COPY_DEST);
             ensure_state(&list, src, COPY_SOURCE);
             crate::texture::host_written(dst);
+            // RUN56-8：CopyResource 的源/目的（只读计数）。
+            #[cfg(windows)]
+            {
+                crate::planes::note_write(crate::planes::resource_ptr(from), 1, "copy_src");
+                crate::planes::note_write(crate::planes::resource_ptr(to), 2, "copy_dst");
+                crate::stopwatch::tick(2, 1);
+                crate::trace::note_arg("copy_resource", 1);
+            }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
+            #[cfg(feature = "diagnostics")]
+            {
+                let d = unsafe { to.GetDesc() };
+                if d.Width == 3840 && d.Height == 2160 {
+                    let s = unsafe { from.GetDesc() };
+                    tracing::info!(
+                        target: "victory_gpu::rtv4k",
+                        frame = crate::queue::presented() + 1,
+                        dst_w = d.Width as u32,
+                        dst_h = d.Height,
+                        dst_fmt = d.Format.0,
+                        src_w = s.Width as u32,
+                        src_h = s.Height,
+                        src_fmt = s.Format.0,
+                        "CopyResource into 4K"
+                    );
+                }
+            }
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
         } else if let (Some((to, a)), Some((from, b))) = (
@@ -901,6 +930,10 @@ extern "system" fn copy_texture_region(
                     host_box,
                 )
             };
+            #[cfg(windows)]
+            crate::planes::note_write(to_location.resource as usize, 3, "region");
+            crate::stopwatch::tick(2, 1);
+            crate::trace::note("copy_texture_region");
             // The GPU only populated the copied rectangle in staging. Preserve
             // the rest of each destination row and the gaps between slices.
             for slice in 0..u64::from(depth) {
@@ -1001,6 +1034,10 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        #[cfg(windows)]
+        crate::planes::note_write(to_location.resource as usize, 3, "region");
+        crate::stopwatch::tick(2, 1);
+        crate::trace::note("copy_texture_region");
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1136,6 +1173,7 @@ extern "system" fn clear_rtv(
                     State(RENDER_TARGET as i32),
                 )]);
             }
+            crate::trace::note("clear_rtv");
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
     }
@@ -1712,6 +1750,7 @@ mod state {
 
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::trace::note("draw");
 }
 
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
@@ -1807,6 +1846,7 @@ pub(crate) fn take_indirect() -> u64 {
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::trace::note("dispatch");
 }
 #[cfg(not(windows))]
 extern "system" fn dispatch(_: This) {

@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use super::{lower, io, ir, resource, structure};
+use super::{lower, io, ir, resource, structure_wide};
 use crate::ShaderError;
 use crate::gfx10::{self, Encoding, test_asm::{S_ENDPGM, bytes, opcodes, sopp}};
 use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
@@ -188,7 +188,7 @@ fn translate(native: &NativeProgram, offset: usize) -> Result<(), (&'static str,
     let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).map_err(|e| ("ir", e))?;
     let res = resource::track(&p, &native.layout, native.stage).map_err(|e| ("resource", e))?;
     let io = io::raise(&p, native).map_err(|e| ("io", e))?;
-    let st = structure::structure(&p).map_err(|e| ("structure", e))?;
+    let st = structure_wide::structure(&p).map_err(|e| ("structure", e))?;
     lower::AUDIT_OFFSET.set(Some(offset));
     let lowered = lower::lower(&lower::Parts {
         native, p: &p, st: &st, io: &io, res: &res, inputs: Vec::new(), outputs: Vec::new(),

@@ -234,6 +234,31 @@ pub(crate) fn bound(
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
+    // RUN56-11：概况与索引上限观测（只读；max_index 主机侧拿不到，记 -1）。
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static OVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let limit = victory_shader::emit::view_heap_limit();
+    let max_index: i64 = -1;
+    if call <= 8 {
+        tracing::info!(
+            frame = crate::queue::presented(),
+            call,
+            draws = spec.2,
+            max_index,
+            limit,
+            "indirect bound"
+        );
+    }
+    if max_index >= 0 && max_index as u32 >= limit && OVER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+        tracing::error!(
+            frame = crate::queue::presented(),
+            max = max_index,
+            limit,
+            cum_draws = crate::stopwatch::cum_draws(),
+            "indirect index over limit"
+        );
+    }
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
     record_clamp(c, &list.list, &dst, budget, src, count, spec).then_some(dst)

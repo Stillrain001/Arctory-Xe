@@ -10,7 +10,7 @@ use super::{HostShader, container, lower, validator};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
-use crate::{io, ir, resource, structure};
+use crate::{io, ir, resource, structure_wide};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 
@@ -134,7 +134,7 @@ fn lower_test_shader(native: &NativeProgram, parts: &[(crate::FourCC, &[u8])]) -
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let res = resource::track(&p, &native.layout, native.stage).unwrap();
     let io = io::raise(&p, native).unwrap();
-    let st = structure::structure(&p).unwrap();
+    let st = structure_wide::structure(&p).unwrap();
     let shader = super::emit(&container, native, &p, &st, &io, &res, super::Target::ANY).expect("emit");
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -1392,7 +1392,7 @@ fn build_lanes_cs(body: &[u32]) -> Result<HostShader, String> {
     let p = ir::build(&native.code, native.wave64, native.vgprs).map_err(|e| format!("{e:?}"))?;
     let res = resource::track(&p, &native.layout, native.stage).map_err(|e| format!("{e:?}"))?;
     let io = io::raise(&p, &native).map_err(|e| format!("{e:?}"))?;
-    let st = structure::structure(&p).map_err(|e| format!("{e:?}"))?;
+    let st = structure_wide::structure(&p).map_err(|e| format!("{e:?}"))?;
     let lowered = lower::lower(&lower::Parts {
         native: &native,
         p: &p,

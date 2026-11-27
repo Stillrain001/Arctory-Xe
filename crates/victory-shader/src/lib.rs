@@ -16,6 +16,7 @@ pub mod native;
 pub mod resource;
 pub mod sgpr_spill;
 pub mod structure;
+pub mod structure_wide;
 pub mod unspill;
 
 pub use dxbc::{Container, FourCC, Part};

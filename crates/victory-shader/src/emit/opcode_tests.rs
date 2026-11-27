@@ -5,7 +5,7 @@ use std::sync::{Mutex, MutexGuard};
 use super::host::{Dispatch, Host, Root, View};
 use super::opcode_audit::{compute, root_param, sop1, sop2, sopc, vop1};
 use super::validator::Validator;
-use super::{Container, emit, io, ir, resource, structure};
+use super::{Container, emit, io, ir, resource, structure_wide};
 use crate::gfx10::{Encoding, test_asm::{S_ENDPGM, opcodes}};
 use crate::native::{RootType, StageIo};
 
@@ -49,7 +49,7 @@ impl Gpu {
         let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
         let res = resource::track(&p, &native.layout, native.stage).unwrap();
         let io = io::raise(&p, &native).unwrap();
-        let st = structure::structure(&p).unwrap();
+        let st = structure_wide::structure(&p).unwrap();
         let mut shader = emit(&c, &native, &p, &st, &io, &res, crate::emit::Target::ANY)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         if let Some(v) = &mut self.validator {

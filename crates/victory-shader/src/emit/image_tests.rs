@@ -13,7 +13,7 @@ use crate::dxbc::{self, Container};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
-use crate::{ShaderError, io, ir, resource, structure};
+use crate::{ShaderError, io, ir, resource, structure_wide};
 
 /// Lanes in the group (one wave of 32: eight quads).
 const LANES: usize = 32;
@@ -225,7 +225,7 @@ fn lower(words: &[u32]) -> Result<HostShader, ShaderError> {
     let p = ir::build(&n.code, n.wave64, n.vgprs)?;
     let res = resource::track(&p, &n.layout, n.stage)?;
     let io = io::raise(&p, &n)?;
-    let st = structure::structure(&p)?;
+    let st = structure_wide::structure(&p)?;
     let bytes = dxbc::build(&[]);
     let c = Container::parse(&bytes)?;
     emit(&c, &n, &p, &st, &io, &res, crate::emit::Target::ANY)

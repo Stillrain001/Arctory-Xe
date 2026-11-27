@@ -114,10 +114,11 @@ mod wave;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
-use crate::{ShaderError, io, ir, resource, structure};
+use crate::{ShaderError, io, ir, resource, structure_wide};
 
 pub use rectangle::rectangle_geometry;
 pub use sampler::StaticSampler;
+pub use container::{rewrite_input_signature, signature_rows};
 pub use shader::{ROOT_CBV_SPACE, SAMPLER_SPACE, STRIDE_SPACE, USER_DATA_SPACE};
 
 /// The loop limit without an override: 2^20.
@@ -210,6 +211,97 @@ pub const OWN_SLOTS: u32 = VIEW_SLOTS - 1024;
 /// take them from title data, and one past the heap stops the host GPU.
 fn limits_indices() -> bool {
     !cfg!(test)
+}
+
+/// 主机真实视图堆的「空槽」下标（0：不限，回到老行为）。着色器翻译时若已设，
+/// 任何 >= 它的视图索引都读这个空槽。越界读描述符在 NVIDIA 上会挂、在 AMD 上
+/// 会摘设备（见 `set_view_heap_limit`）。
+static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// 设为主机真实堆顶（最后一个有效槽）；0 表示不限。由 `victory-gpu` 探测后调用。
+pub fn set_view_heap_limit(null_slot: u32) {
+    VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 当前上限（0：不限）。
+pub fn view_heap_limit() -> u32 {
+    VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `VICTORY_VIEW_LIMIT` 的解析结果：`Some(0)` = off（回到 OWN_SLOTS-1），
+/// `Some(n)` = 数值上限，`None` = auto（用 `set_view_heap_limit` 的探测值）。
+fn forced_view_limit() -> Option<u32> {
+    static FORCED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *FORCED.get_or_init(|| {
+        let raw = std::env::var("VICTORY_VIEW_LIMIT").ok();
+        let Some(v) = raw.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
+            return None;
+        };
+        if v == "auto" {
+            return None;
+        }
+        if v == "off" || v == "0" {
+            return Some(0);
+        }
+        match v.parse::<u32>() {
+            Ok(n) => Some(n),
+            Err(_) => {
+                // 非法值按 auto，只警告一次，不 panic。
+                eprintln!("VICTORY_VIEW_LIMIT={v:?} 无法解析，按 auto 处理");
+                None
+            }
+        }
+    })
+}
+
+/// 索引钳制的实际上限：`VICTORY_VIEW_LIMIT` 优先；未设时沿用
+/// `set_view_heap_limit` 的探测值；都没有则 [`OWN_SLOTS`] 老行为。
+fn index_limit() -> u32 {
+    match forced_view_limit() {
+        Some(0) => OWN_SLOTS - 1,
+        Some(n) => n,
+        None => {
+            let limit = view_heap_limit();
+            if limit == 0 {
+                OWN_SLOTS - 1
+            } else {
+                (OWN_SLOTS - 1).min(limit)
+            }
+        }
+    }
+}
+
+/// RUN56-5 钳制计数（翻译期口径，见报告说明）。
+static CLAMP_EMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CLAMP_CONST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CLAMP_BUCKETS: [std::sync::atomic::AtomicU64; 16] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+
+/// 每处「插入了钳制比较」的翻译调用一次。
+pub(crate) fn note_clamp_emitted() {
+    CLAMP_EMITTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 若被钳的索引是编译期常量且确实 > 上限，单独计数并分桶。
+pub(crate) fn note_clamp_const(orig: u32, limit: u32) {
+    if orig > limit {
+        CLAMP_CONST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        CLAMP_BUCKETS[((orig >> 16).min(15)) as usize]
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 计数快照（供后续查询）。
+pub fn view_clamp_counts() -> (u64, u64, [u64; 16]) {
+    let mut buckets = [0u64; 16];
+    for (i, b) in buckets.iter_mut().enumerate() {
+        *b = CLAMP_BUCKETS[i].load(std::sync::atomic::Ordering::Relaxed);
+    }
+    (
+        CLAMP_EMITTED.load(std::sync::atomic::Ordering::Relaxed),
+        CLAMP_CONST.load(std::sync::atomic::Ordering::Relaxed),
+        buckets,
+    )
 }
 
 /// A translated shader and what the host binds for it.
@@ -337,7 +429,7 @@ pub fn translate_for(container: &[u8], target: Target) -> Result<HostShader, Sha
     crate::sgpr_spill::forward(&mut p);
     let traces = resource::traces_rays(&p);
     let io = io::raise(&p, &native)?;
-    let st = structure::structure(&p)?;
+    let st = structure_wide::structure(&p)?;
     let with = |addresses: bool| {
         let res = resource::track_with(&p, &native.layout, native.stage, addresses)?;
         emit(&c, &native, &p, &st, &io, &res, target)
@@ -351,21 +443,115 @@ pub fn translate_for(container: &[u8], target: Target) -> Result<HostShader, Sha
     plain
 }
 
+/// Group-barrier behaviour (`VICTORY_GROUP_SYNC`): 0 no waits, 1 selective,
+/// 2 every barrier waits (default). Ported from victory-fork for the paired
+/// wave64 path.
+pub fn group_sync() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_GROUP_SYNC").ok().as_deref().map(str::trim) {
+        Some("0") => 0,
+        Some("1") => 1,
+        _ => 2,
+    })
+}
+
+/// The `VICTORY_WAVE64_PAIRED` predicate itself: true only for the string "1".
+fn paired_enabled_with(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+fn paired_enabled_in_env() -> bool {
+    paired_enabled_with(std::env::var_os("VICTORY_WAVE64_PAIRED").as_deref())
+}
+
+/// Whether the paired wave64 path may be tried (`VICTORY_WAVE64_PAIRED=1`).
+#[cfg(not(test))]
+pub fn paired_compute_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(paired_enabled_in_env)
+}
+
+// Test-only override, so the gate can observe both values without racing the
+// process environment (a `OnceLock` cannot be re-armed within one process).
+#[cfg(test)]
+thread_local! {
+    static PAIRED_TEST_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets the test override ([`None`] returns to the environment).
+#[cfg(test)]
+pub(crate) fn set_paired_test_override(value: Option<bool>) {
+    PAIRED_TEST_OVERRIDE.with(|c| c.set(value));
+}
+
+/// Test builds honour [`set_paired_test_override`] when set, else read the
+/// environment; production builds cache the answer.
+#[cfg(test)]
+pub fn paired_compute_enabled() -> bool {
+    match PAIRED_TEST_OVERRIDE.with(|c| c.get()) {
+        Some(value) => value,
+        None => paired_enabled_in_env(),
+    }
+}
+
+/// Whether an `Unsupported` reason is one the paired wave64 path can take
+/// over. Prefix match on the lowering's refusal strings.
+fn unsupported_needs_pair(what: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "console wave64 lanes",
+        "a wave64 group sharing LDS",
+        "a lane permute",
+        "a lane mask read",
+        "a wave reduction in a wave64",
+    ];
+    PREFIXES.iter().any(|prefix| what.starts_with(prefix))
+}
+
 /// Emits a program whose earlier stages already ran, for `target`.
 pub fn emit(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
-    st: &structure::Structured,
+    st: &structure_wide::Structured,
     io: &io::Io,
     res: &resource::Resources,
     target: Target,
+) -> Result<HostShader, ShaderError> {
+    emit_with_paired(c, native, p, st, io, res, target, paired_compute_enabled())
+}
+
+/// [`emit`] with the paired wave64 retry allowed or not.
+fn emit_with_paired(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure_wide::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    target: Target,
+    allow_paired: bool,
 ) -> Result<HostShader, ShaderError> {
     let original = emit_program(c, native, p, st, io, res, target);
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
         return original;
+    }
+    // A wave64 compute program on a host without 64-lane waves: try the paired
+    // form (two guest lanes per hardware lane) before anything else.
+    if allow_paired
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && !target.runs(64)
+        && matches!(&original, Err(ShaderError::Unsupported { what, .. }) if unsupported_needs_pair(what))
+    {
+        match emit_paired(c, native, p, st, res, target) {
+            Ok(shader) => return Ok(shader),
+            Err(e) if std::env::var_os("VICTORY_WAVE_WHY").is_some() => {
+                eprintln!("paired wave64 compute unavailable: {e}");
+            }
+            Err(_) => {}
+        }
     }
     let edges = threading::constant_edges(p, st);
     if edges.is_empty() {
@@ -374,17 +560,51 @@ pub fn emit(
     // Renaming from registers undoes forwarded reloads: forward them again.
     let mut p = ir::thread_edges(p, &edges)?;
     crate::sgpr_spill::forward(&mut p);
-    let st = structure::structure(&p)?;
+    let st = structure_wide::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track_with(&p, &native.layout, native.stage, res.addresses)?;
     emit_program(c, native, &p, &st, &io, &res, target)
+}
+
+/// The paired retry: re-structurise with the whole-wave branches widened, then
+/// lower with [`lower::with_paired`]. Any failure falls back to the caller's
+/// original path.
+fn emit_paired(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure_wide::Structured,
+    res: &resource::Resources,
+    target: Target,
+) -> Result<HostShader, ShaderError> {
+    let wide: std::collections::HashSet<usize> = st
+        .wave_any
+        .iter()
+        .enumerate()
+        .filter_map(|(b, kind)| kind.map(|_| b))
+        .collect();
+    let st = structure_wide::structure_wide(p, &wide)?;
+    for (b, exit) in st.exits.iter().enumerate() {
+        if let structure_wide::LaneExit::Branch { when, .. } = *exit
+            && !wide.contains(&b)
+            && st.bools.support(when).iter().any(|a| !matches!(a, structure_wide::Atom::Uniform(_)))
+        {
+            return Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "a branch without a whole-wave decision",
+            });
+        }
+    }
+    let io = io::raise(p, native)?;
+    let res = resource::track_with(p, &native.layout, native.stage, res.addresses)?;
+    lower::with_paired(|| emit_program(c, native, p, &st, &io, &res, target))
 }
 
 fn emit_program(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
-    st: &structure::Structured,
+    st: &structure_wide::Structured,
     io: &io::Io,
     res: &resource::Resources,
     target: Target,
@@ -485,7 +705,7 @@ fn emit_program(
     };
     let l = match lower::lower(&parts) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::CONSOLE_FLOW => {
-            let console = structure::structure_console(p);
+            let console = structure_wide::structure_console(p);
             let lowered = match &console {
                 Ok(console) => {
                     parts.st = console;
@@ -783,7 +1003,7 @@ mod tests {
         let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
         let res = resource::track(&p, &native.layout, native.stage).unwrap();
         let io = io::raise(&p, &native).unwrap();
-        let st = structure::structure(&p).unwrap();
+        let st = structure_wide::structure(&p).unwrap();
         let out = emit(&c, &native, &p, &st, &io, &res, Target::ANY).unwrap();
         // dxil.dll, where there is one, checks the flags against the module.
         #[cfg(windows)]
@@ -825,7 +1045,7 @@ mod tests {
         let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
         let res = resource::track(&p, &native.layout, native.stage).unwrap();
         let io = io::raise(&p, &native).unwrap();
-        let st = structure::structure(&p).unwrap();
+        let st = structure_wide::structure(&p).unwrap();
         let container = crate::dxbc::build(&[]);
         let c = Container::parse(&container).unwrap();
         if let Err(e) = emit(&c, &native, &p, &st, &io, &res, Target::ANY) {
@@ -989,7 +1209,7 @@ mod tests {
             let p = crate::ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
             let res = crate::resource::track(&p, &native.layout, native.stage).unwrap();
             let io = crate::io::raise(&p, &native).unwrap();
-            let st = crate::structure::structure(&p).unwrap();
+            let st = crate::structure_wide::structure(&p).unwrap();
             let out = super::emit(&c, &native, &p, &st, &io, &res, Target::ANY).unwrap();
             // dxil.dll, where there is one, checks PSV0 against the module.
             #[cfg(windows)]
@@ -1058,7 +1278,7 @@ mod tests {
         let p = crate::ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
         let res = crate::resource::track(&p, &native.layout, native.stage).unwrap();
         let io = crate::io::raise(&p, &native).unwrap();
-        let st = crate::structure::structure(&p).unwrap();
+        let st = crate::structure_wide::structure(&p).unwrap();
         // Translated or refused with a reason; it must not panic.
         let _ = super::emit(&c, &native, &p, &st, &io, &res, Target::ANY);
     }
@@ -1096,7 +1316,7 @@ mod tests {
         let p = crate::ir::build(&native.code, native.wave64, native.vgprs)?;
         let res = crate::resource::track(&p, &native.layout, native.stage)?;
         let io = crate::io::raise(&p, native)?;
-        let st = crate::structure::structure(&p)?;
+        let st = crate::structure_wide::structure(&p)?;
         super::emit(&c, native, &p, &st, &io, &res, target)
     }
 
@@ -1275,7 +1495,7 @@ mod tests {
             assert_eq!(decoded[3].name(), Some(name));
             let res = crate::resource::track(&p, &native.layout, native.stage).unwrap();
             let io = crate::io::raise(&p, &native).unwrap();
-            let st = crate::structure::structure(&p).unwrap();
+            let st = crate::structure_wide::structure(&p).unwrap();
             if let Err(e) = super::emit(&c, &native, &p, &st, &io, &res, crate::emit::Target::ANY) {
                 panic!("{name}: {e}");
             }
@@ -1352,7 +1572,7 @@ mod tests {
         let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
         let res = crate::resource::track(&p, &native.layout, native.stage).unwrap();
         let io = crate::io::raise(&p, &native).unwrap();
-        let st = crate::structure::structure(&p).unwrap();
+        let st = crate::structure_wide::structure(&p).unwrap();
         let l = super::lower::lower(&super::lower::Parts {
             native: &native,
             p: &p,
@@ -1510,7 +1730,7 @@ mod tests {
         let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
         let res = crate::resource::track(&p, &native.layout, native.stage).unwrap();
         let io = crate::io::raise(&p, &native).unwrap();
-        let st = crate::structure::structure(&p).unwrap();
+        let st = crate::structure_wide::structure(&p).unwrap();
         let l = super::lower::lower(&super::lower::Parts {
             native: &native,
             p: &p,
@@ -1676,7 +1896,7 @@ mod tests {
         let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
         let res = crate::resource::track(&p, &native.layout, native.stage).unwrap();
         let io = crate::io::raise(&p, &native).unwrap();
-        let st = crate::structure::structure(&p).unwrap();
+        let st = crate::structure_wide::structure(&p).unwrap();
         let l = super::lower::lower(&super::lower::Parts {
             native: &native,
             p: &p,
@@ -1835,7 +2055,7 @@ mod tests {
         let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
         let res = crate::resource::track(&p, &native.layout, native.stage).unwrap();
         let io = crate::io::raise(&p, &native).unwrap();
-        let st = crate::structure::structure(&p).unwrap();
+        let st = crate::structure_wide::structure(&p).unwrap();
         let l = super::lower::lower(&super::lower::Parts {
             native: &native,
             p: &p,
@@ -1980,7 +2200,7 @@ mod barycentric_tests {
         let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
         let res = resource::track(&p, &native.layout, native.stage)?;
         let io = io::raise(&p, &native)?;
-        let st = structure::structure(&p)?;
+        let st = structure_wide::structure(&p)?;
         emit(&c, &native, &p, &st, &io, &res, crate::emit::Target::ANY)
     }
 
@@ -2511,7 +2731,7 @@ mod atomic_tests {
                 &Container::parse(&bytes).unwrap(),
                 &native,
                 &p,
-                &structure::structure(&p).unwrap(),
+                &structure_wide::structure(&p).unwrap(),
                 &io::raise(&p, &native).unwrap(),
                 &resource::track(&p, &native.layout, native.stage).unwrap(),
                 Target::ANY,
@@ -2636,7 +2856,7 @@ mod packed_half_tests {
         let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
         let res = resource::track(&p, &native.layout, native.stage)?;
         let io = io::raise(&p, &native)?;
-        let st = structure::structure(&p)?;
+        let st = structure_wide::structure(&p)?;
         emit(&c, &native, &p, &st, &io, &res, crate::emit::Target::ANY)
     }
 
@@ -2761,7 +2981,7 @@ mod pr306_tests {
         let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
         let res = resource::track(&p, &native.layout, native.stage).unwrap();
         let io = io::raise(&p, native).unwrap();
-        let st = structure::structure(&p).unwrap();
+        let st = structure_wide::structure(&p).unwrap();
         emit(&c, native, &p, &st, &io, &res, crate::emit::Target::ANY)
     }
 
@@ -2970,5 +3190,34 @@ mod pr306_tests {
         let ps = emit_synthetic(&[(FourCC::OSG1, &osg1)], &native).unwrap();
         #[cfg(windows)]
         validate_if_available(&ps.dxil);
+    }
+}
+
+#[cfg(test)]
+mod paired_gate_tests {
+    #[test]
+    fn paired_gate_reads_the_environment() {
+        use std::ffi::OsStr;
+        // 未设（无覆盖、环境无值）→ false。
+        super::set_paired_test_override(None);
+        assert!(!super::paired_enabled_with(None));
+        assert!(!super::paired_compute_enabled());
+        // 设 "1" → true。
+        assert!(super::paired_enabled_with(Some(OsStr::new("1"))));
+        super::set_paired_test_override(Some(true));
+        assert!(super::paired_compute_enabled());
+        // 其他值 → false。
+        assert!(!super::paired_enabled_with(Some(OsStr::new("0"))));
+        assert!(!super::paired_enabled_with(Some(OsStr::new("true"))));
+        // 恢复：无覆盖时按环境（本进程未设）。
+        super::set_paired_test_override(None);
+        assert!(!super::paired_compute_enabled());
+    }
+
+    #[test]
+    fn view_heap_limit_is_unset_in_tests() {
+        // 测试环境必须是「不限」，否则会按新上限改行为。
+        assert_eq!(super::view_heap_limit(), 0);
+        assert_eq!(super::index_limit(), super::OWN_SLOTS - 1);
     }
 }

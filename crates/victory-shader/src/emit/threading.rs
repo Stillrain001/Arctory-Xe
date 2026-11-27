@@ -3,7 +3,7 @@
 //! the other successor, even if an ordinary SSA phi joins their values.
 use crate::gfx10::{Fields, Operand, Valu};
 use crate::ir::{Exit, Program, Reg, Value};
-use crate::structure::{Atom, Bool, LaneExit, Structured};
+use crate::structure_wide::{Atom, Bool, LaneExit, Structured};
 use std::collections::HashMap;
 
 fn plain(v: &Valu) -> bool {
@@ -151,7 +151,7 @@ pub(super) fn constant_edges(p: &Program, st: &Structured) -> Vec<(usize, usize,
 mod tests {
     use super::*;
     use crate::ir;
-    use crate::structure;
+    use crate::structure_wide;
 
     // s8 initially holds a descriptor address. One arm overwrites it with
     // a buffer load and sets v1. Only that arm can use s8 as the stored value.
@@ -185,7 +185,7 @@ mod tests {
     #[test]
     fn only_the_buffer_load_reaches_the_numeric_read() {
         let p = program(&WORDS);
-        let st = structure::structure(&p).unwrap();
+        let st = structure_wide::structure(&p).unwrap();
         let edges = constant_edges(&p, &st);
         assert_eq!(edges, [(0, 2, 4)]);
         let p = ir::thread_edges(&p, &edges).unwrap();
@@ -208,11 +208,11 @@ mod tests {
         words[5] = 0x7e020202; // v1 = s2
         words[10] = 0x7e020203; // v1 = s3
         let p = program(&words);
-        assert!(constant_edges(&p, &structure::structure(&p).unwrap()).is_empty());
+        assert!(constant_edges(&p, &structure_wide::structure(&p).unwrap()).is_empty());
         let mut words = WORDS;
         words[6] = 0x7d840080; // compare 0 with lane-dependent v0
         words[7] = 0xbf870003; // branch on VCC
         let p = program(&words);
-        assert!(constant_edges(&p, &structure::structure(&p).unwrap()).is_empty());
+        assert!(constant_edges(&p, &structure_wide::structure(&p).unwrap()).is_empty());
     }
 }

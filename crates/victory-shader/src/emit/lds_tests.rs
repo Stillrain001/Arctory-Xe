@@ -7,7 +7,7 @@ use super::{HostShader, lower, validator};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
-use crate::{io, ir, resource, structure};
+use crate::{io, ir, resource, structure_wide};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 /// `s_waitcnt` with every counter at 0.
@@ -159,7 +159,7 @@ fn build_cs(body: &[u32], threads: u32) -> HostShader {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let res = resource::track(&p, &native.layout, native.stage).expect("resource::track");
     let io = io::raise(&p, &native).expect("io::raise");
-    let st = structure::structure(&p).expect("structure");
+    let st = structure_wide::structure(&p).expect("structure");
     let lowered = lower::lower(&lower::Parts {
         native: &native,
         p: &p,

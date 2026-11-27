@@ -6,6 +6,7 @@
 //! instructions of `main` in block order.
 
 pub mod opt;
+pub(super) mod paired;
 
 use std::collections::HashMap;
 

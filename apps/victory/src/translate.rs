@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::Result;
 use victory_shader::emit::host::{self, Host};
 use victory_shader::emit::{self, validator::Validator};
-use victory_shader::structure::{self, Atom, LaneExit};
+use victory_shader::structure_wide::{self, Atom, LaneExit};
 use victory_shader::{
     Container, FourCC, HwStage, NativeProgram, RootType, ShaderError, ir,
 };
@@ -430,7 +430,7 @@ fn translate(
                         Err(e) => t.fail(e.to_string(), || format!("{} {:?}", example(), p.stage)),
                     }
                 }
-                let structured = match structure::structure(&program) {
+                let structured = match structure_wide::structure(&program) {
                     Ok(s) => {
                         tally_structured(&program, &s, t);
                         Some(s)
@@ -725,7 +725,7 @@ fn tally_resources(p: &NativeProgram, r: &resource::Resources, t: &mut Tally) {
     t.unlisted += traced.difference(&listed).count();
 }
 
-fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Tally) {
+fn tally_structured(program: &ir::Program, s: &structure_wide::Structured, t: &mut Tally) {
     t.structured += 1;
     for (block, guards) in program.blocks.iter().zip(&s.guards) {
         t.vector += block

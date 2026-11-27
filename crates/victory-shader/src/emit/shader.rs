@@ -405,9 +405,16 @@ impl Shader {
     ) -> V {
         // An index past the heap is a fault that stops the host GPU.
         let index = if !sampler && super::limits_indices() {
-            let last = self.m.i32(super::OWN_SLOTS - 1);
+            let limit = super::index_limit();
+            let const_orig = self.m.int_value(index).map(|v| v as u32);
+            let last = self.m.i32(limit);
             let i32t = self.t.i32;
-            self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last])
+            let clamped = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+            super::note_clamp_emitted();
+            if let Some(orig) = const_orig {
+                super::note_clamp_const(orig, limit);
+            }
+            clamped
         } else {
             index
         };

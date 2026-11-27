@@ -150,6 +150,11 @@ impl Shader {
             .unwrap_or_default();
         String::from_utf8_lossy(name).into_owned()
     }
+
+    /// 标题 shader 容器字节（供拒绝分支做签名对照/对齐）。
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
 }
 
 impl std::fmt::Debug for Shader {

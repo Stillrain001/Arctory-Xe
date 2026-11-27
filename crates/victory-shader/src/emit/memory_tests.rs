@@ -4,7 +4,7 @@ use crate::gfx10::{Encoding, Fields, NULL, Operand};
 use crate::native::{
     ComputeIo, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
-use crate::{HwStage, ShaderError, gfx10, io, ir, resource, structure};
+use crate::{HwStage, ShaderError, gfx10, io, ir, resource, structure_wide};
 
 fn ds(op: u32, offset: u32, dst: u32, addr: u32, data0: u32, data1: u32) -> [u32; 2] {
     [
@@ -112,7 +112,7 @@ fn shader_with(
     let p = ir::build(&native.code, native.wave64, native.vgprs)?;
     let res = resource::track(&p, &native.layout, native.stage)?;
     let io = io::raise(&p, &native)?;
-    let st = structure::structure(&p)?;
+    let st = structure_wide::structure(&p)?;
     let empty = super::container::build(&[]);
     emit(&Container::parse(&empty)?, &native, &p, &st, &io, &res, crate::emit::Target::ANY)
 }

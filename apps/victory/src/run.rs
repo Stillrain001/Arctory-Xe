@@ -121,7 +121,18 @@ pub fn run(
         mapped: std::sync::Mutex::new(dlls.clone()),
         lock: LoaderLock::default(),
     };
+    let deny: Vec<String> = std::env::var("VICTORY_DENY_DLLS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
+        let lower = file.to_ascii_lowercase();
+        if deny.iter().any(|d| lower.starts_with(d.as_str())) {
+            println!("title dll      {file} denied (VICTORY_DENY_DLLS)");
+            return Ok(None);
+        }
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     // SAFETY: imports are bound; from here on we run title code.

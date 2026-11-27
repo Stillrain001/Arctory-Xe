@@ -424,6 +424,9 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if unsafe { emulate_amd_only(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    if let Some(disposition) = unsafe { bypass_zero_divisor(info) } {
+        return disposition;
+    }
     // SAFETY: as above.
     let code = unsafe { (*(*info).ExceptionRecord).ExceptionCode };
     if FATAL.contains(&code) {
@@ -504,6 +507,80 @@ unsafe fn thrown(p: &[usize]) -> String {
     }
 }
 
+/// Prints `n` machine words from `address`, when that memory is readable,
+/// so a fault on a pointer shows what the object held.
+fn dump_words(label: &str, address: usize, n: usize, line: &mut impl FnMut(String)) {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    if address < 0x10000 {
+        return;
+    }
+    // SAFETY: VirtualQuery only writes `info`.
+    let mut info = unsafe { std::mem::zeroed::<MEMORY_BASIC_INFORMATION>() };
+    // SAFETY: as above.
+    let answered = unsafe {
+        VirtualQuery(
+            address as *const _,
+            &mut info,
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if answered == 0
+        || info.State != MEM_COMMIT
+        || info.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0
+    {
+        return;
+    }
+    let region_end = (address & !0xfff) + info.RegionSize;
+    if address + n * 8 > region_end {
+        return;
+    }
+    // SAFETY: committed, readable, and inside the region.
+    let words = unsafe { std::slice::from_raw_parts(address as *const u64, n) };
+    let mut text = format!("  {label} @ {address:#x}:");
+    for (i, word) in words.iter().enumerate() {
+        if i % 4 == 0 {
+            text.push_str(&format!("\n    +{i:02x}"));
+        }
+        text.push_str(&format!(" {word:016x}"));
+    }
+    line(text);
+}
+
+/// For `div dword ptr [rdi + 0x10c]` with a zero divisor: put a 1 there,
+/// leave the quotient and remainder as 0/1 would, and carry on. A one-slot
+/// ring is the smallest thing such a counter can mean.
+///
+/// # Safety
+/// The exception is a divide fault on a readable heap field.
+unsafe fn bypass_zero_divisor(info: *mut EXCEPTION_POINTERS) -> Option<i32> {
+    if std::env::var_os("VICTORY_ZERO_DIV_BYPASS").is_none() {
+        return None;
+    }
+    // SAFETY: the system passes valid exception pointers.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    if record.ExceptionCode != EXCEPTION_INT_DIVIDE_BY_ZERO {
+        return None;
+    }
+    // Only the one site we know: `f7 b7 0c 01 00 00` (div dword [rdi+0x10c]).
+    // SAFETY: the CPU just fetched the bytes at Rip.
+    let bytes = unsafe { (context.Rip as *const [u8; 6]).read_unaligned() };
+    if bytes != [0xf7, 0xb7, 0x0c, 0x01, 0x00, 0x00] {
+        return None;
+    }
+    // SAFETY: `rdi` points at the object with that field.
+    let divisor = unsafe { &mut *(context.Rdi as *mut i32).add(0x10c / 4) };
+    if *divisor == 0 {
+        *divisor = 1;
+    }
+    context.Rax = 0;
+    context.Rdx = 0;
+    context.Rip += 6;
+    eprintln!("VIctory: zero-divisor bypass at {:#x} (object {:#x})", context.Rip, context.Rdi);
+    Some(-1) // EXCEPTION_CONTINUE_EXECUTION
+}
+
 /// # Safety
 /// See [`report_unhandled`].
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
@@ -563,6 +640,11 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R14,
         context.R15
     ));
+    if std::env::var_os("VICTORY_CRASH_DUMP").is_some() {
+        dump_words("rdi", context.Rdi as usize, 16, &mut line);
+        dump_words("r12", context.R12 as usize, 16, &mut line);
+        dump_words("r13", context.R13 as usize, 16, &mut line);
+    }
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }

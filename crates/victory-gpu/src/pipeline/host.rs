@@ -95,6 +95,202 @@ impl Default for GraphicsState {
 /// How many made mesh pipelines have had their state logged (RUN18): the
 /// first few hundred are enough to compare against the refused ones.
 static MESH_MADE_LOGGED: AtomicU32 = AtomicU32::new(0);
+/// RUN56-3：前 N 条成功 graphics 管线的 state 计数。
+static GRAPHICS_MADE_LOGGED: AtomicU32 = AtomicU32::new(0);
+
+/// RUN56-4：成功管线里出现过的 pixel / mesh shader 池（各 48，按 hash 去重）。
+static GOOD_PS: std::sync::Mutex<Vec<Arc<Shader>>> = std::sync::Mutex::new(Vec::new());
+static GOOD_MS: std::sync::Mutex<Vec<Arc<Shader>>> = std::sync::Mutex::new(Vec::new());
+/// 本轮交叉试验只对前 6 条拒绝执行。
+static CROSS_DONE: AtomicU32 = AtomicU32::new(0);
+
+fn note_good(shader: &Arc<Shader>, mesh: bool) {
+    let pool = if mesh { &GOOD_MS } else { &GOOD_PS };
+    let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+    if p.len() < 48 && !p.iter().any(|s| s.hash == shader.hash) {
+        tracing::debug!(mesh, hash = %shader.hash, "good shader pooled");
+        p.push(shader.clone());
+    }
+}
+
+fn row_count(container: &[u8], part: victory_shader::dxbc::FourCC) -> usize {
+    victory_shader::emit::signature_rows(container, part)
+        .map(|r| r.len())
+        .unwrap_or(0)
+}
+
+fn pick_partner(
+    pool: &[Arc<Shader>],
+    need_rows: usize,
+    part: victory_shader::dxbc::FourCC,
+) -> Option<Arc<Shader>> {
+    pool.iter()
+        .find(|s| row_count(s.container(), part) == need_rows)
+        .cloned()
+}
+
+fn dump_cross(tag: &str, bytes: &[u8]) {
+    let Some(dir) = std::env::var_os("VICTORY_SHADER_DUMP") else {
+        return;
+    };
+    let path = std::path::Path::new(&dir).join(format!("cross-{tag}.dxbc"));
+    if let Err(e) = std::fs::write(&path, bytes) {
+        tracing::warn!(error = %e, ?path, "cross dump failed");
+    }
+}
+
+/// RUN56-4：交叉创建试验。A=坏 MS+好 PS，B=好 MS+坏 PS；对象立即 drop。
+#[allow(clippy::too_many_arguments)]
+fn cross_mesh(
+    host: &crate::host::Host,
+    root: &ID3D12RootSignature,
+    g: &GraphicsState,
+    ms: &Arc<Shader>,
+    ps: &Arc<Shader>,
+    ms_code: D3D12_SHADER_BYTECODE,
+    ps_code: D3D12_SHADER_BYTECODE,
+    depth: Option<D3D12_DEPTH_STENCIL_DESC1>,
+) {
+    use victory_shader::dxbc::FourCC;
+    let _ = ps_code;
+    let mc = ms.container();
+    let pc = ps.container();
+    dump_cross(&format!("ms-{}", ms.hash), mc);
+    dump_cross(&format!("ps-{}", ps.hash), pc);
+
+    // case A：坏 MS + 好 PS
+    let n = row_count(mc, FourCC::OSG1);
+    let ms_rows = victory_shader::emit::signature_rows(mc, FourCC::OSG1).unwrap_or_default();
+    let partner = GOOD_PS
+        .lock()
+        .ok()
+        .and_then(|p| pick_partner(&p, n, FourCC::ISG1));
+    match partner {
+        Some(good_ps) => {
+            let gc = good_ps.container();
+            dump_cross(&format!("A-{}-good-ps", ms.hash), gc);
+            let mut hr: Option<i32> = None;
+            if let Some(newc) = victory_shader::emit::rewrite_input_signature(gc, &ms_rows) {
+                dump_cross(&format!("A-{}-aligned-ps", ms.hash), &newc);
+                if let Ok(nsh) = victory_shader::emit::translate_for(&newc, host.target()) {
+                    let bc = D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: nsh.dxil.as_ptr().cast(),
+                        BytecodeLength: nsh.dxil.len(),
+                    };
+                    let name = format!("cross-A-{}", ms.hash);
+                    let made = match depth {
+                        Some(d) => stream_pipeline(
+                            &host.device,
+                            root,
+                            ms_code,
+                            Some(bc),
+                            g,
+                            Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, d),
+                            &name,
+                            false,
+                        ),
+                        None => stream_pipeline(
+                            &host.device,
+                            root,
+                            ms_code,
+                            Some(bc),
+                            g,
+                            Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth),
+                            &name,
+                            false,
+                        ),
+                    };
+                    hr = made.as_ref().err().map(|e| e.code().0);
+                    drop(made);
+                }
+            }
+            tracing::warn!(case = "cross_bad_ms_good_ps", hr = ?hr, rows = n, partner = %good_ps.hash, "cross");
+        }
+        None => tracing::warn!(case = "cross_bad_ms_good_ps", rows = n, partner = "none", "cross"),
+    }
+
+    // case B：好 MS + 坏 PS
+    let m = row_count(pc, FourCC::ISG1);
+    let partner = GOOD_MS
+        .lock()
+        .ok()
+        .and_then(|p| pick_partner(&p, m, FourCC::OSG1));
+    match partner {
+        Some(good_ms) => {
+            let gc = good_ms.container();
+            dump_cross(&format!("B-{}-good-ms", ps.hash), gc);
+            let gm_rows = victory_shader::emit::signature_rows(gc, FourCC::OSG1).unwrap_or_default();
+            let mut hr: Option<i32> = None;
+            if let Some(newc) = victory_shader::emit::rewrite_input_signature(pc, &gm_rows) {
+                dump_cross(&format!("B-{}-aligned-ps", ps.hash), &newc);
+                if let (Ok(nsh_ms), Ok(nsh_ps)) = (
+                    victory_shader::emit::translate_for(gc, host.target()),
+                    victory_shader::emit::translate_for(&newc, host.target()),
+                ) {
+                    let mb = D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: nsh_ms.dxil.as_ptr().cast(),
+                        BytecodeLength: nsh_ms.dxil.len(),
+                    };
+                    let pb = D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: nsh_ps.dxil.as_ptr().cast(),
+                        BytecodeLength: nsh_ps.dxil.len(),
+                    };
+                    let name = format!("cross-B-{}", ps.hash);
+                    let made = match depth {
+                        Some(d) => stream_pipeline(
+                            &host.device,
+                            root,
+                            mb,
+                            Some(pb),
+                            g,
+                            Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, d),
+                            &name,
+                            false,
+                        ),
+                        None => stream_pipeline(
+                            &host.device,
+                            root,
+                            mb,
+                            Some(pb),
+                            g,
+                            Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth),
+                            &name,
+                            false,
+                        ),
+                    };
+                    hr = made.as_ref().err().map(|e| e.code().0);
+                    drop(made);
+                }
+            }
+            tracing::warn!(case = "cross_good_ms_bad_ps", hr = ?hr, rows = m, partner = %good_ms.hash, "cross");
+        }
+        None => tracing::warn!(case = "cross_good_ms_bad_ps", rows = m, partner = "none", "cross"),
+    }
+}
+
+/// RUN55-7: shaders keys whose graphics-refusal variant probe already ran
+/// (probe once per refusal).
+static VARIANT_PROBED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// RUN56-2：是否尝试把 PS 的 ISG1 行按 MS 的 OSG1 行对齐（默认开，
+/// `VICTORY_MESH_PS_ALIGN=0` 关）。
+fn mesh_ps_align_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_MESH_PS_ALIGN").is_none_or(|v| v != "0")
+    })
+}
+
+/// 签名行摘要：行数 + 前 4 行（行数不等时全列）。
+fn rows_text(rows: &[(String, u32, u32, u8, u8, u8)]) -> String {
+    let take = rows.len().min(4);
+    rows[..take]
+        .iter()
+        .map(|(n, r, m, i, k, c)| format!("{n}#{r} mask=0x{m:x} interp={i} kind={k} type={c}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
 
 /// Integer render target formats: D3D12 cannot blend into them.
 fn integer_format(f: DXGI_FORMAT) -> bool {
@@ -276,32 +472,37 @@ impl GraphicsState {
     /// (RUN18: the same set is logged for the made and the refused ones so
     /// the two differ only where the driver's own cause is).
     fn mesh_fields(&self) -> String {
+        self.state_fields()
+    }
+
+    /// RUN56-3：固定字段名的 PSO state 串，成功样本与拒绝样本共用。
+    pub(crate) fn state_fields(&self) -> String {
         let count = (self.targets.NumRenderTargets as usize).min(8);
         let rts: Vec<i32> = (0..count).map(|i| self.targets.RTFormats[i].0).collect();
         let per_target = self.blend.IndependentBlendEnable.as_bool();
+        let pick = |i: usize| if per_target { i } else { 0 };
         let blend: Vec<u8> = (0..count)
-            .map(|i| self.blend.RenderTarget[if per_target { i } else { 0 }].BlendEnable.0 as u8)
+            .map(|i| self.blend.RenderTarget[pick(i)].BlendEnable.0 as u8)
+            .collect();
+        let masks: Vec<u8> = (0..count)
+            .map(|i| self.blend.RenderTarget[pick(i)].RenderTargetWriteMask)
             .collect();
         format!(
-            "rt_count={} rtf={rts:?} dsv={} samples={}/{} mask=0x{:08x} topo={} strip={} inputs={} ind_blend={} blend_enable={blend:?} fill={} cull={} depth_clip={} conserv={} front_ccw={} depth_on={} depth_write={} depth_func={} stencil={} node_mask=0 flags=0 stream_out=0 as=0 root=1",
+            "n_rt={} rtf={rts:?} blend={blend:?} masks={masks:?} logic={} dsv={} depth_en={} depth_write={} depth_func={} stencil_en={} cull={} topo={} strip={} samples={}x{} alpha_to_coverage={} node=0x00000000 flags=0x0 layout={}",
             self.targets.NumRenderTargets,
+            self.blend.RenderTarget[0].LogicOp.0,
             self.depth_format.0,
-            self.samples.Count,
-            self.samples.Quality,
-            self.sample_mask,
-            self.topology.0,
-            self.strip_cut.0,
-            self.inputs.len(),
-            per_target as u8,
-            self.rasterizer.FillMode.0,
-            self.rasterizer.CullMode.0,
-            self.rasterizer.DepthClipEnable.as_bool() as u8,
-            self.rasterizer.ConservativeRaster.0,
-            self.rasterizer.FrontCounterClockwise.as_bool() as u8,
             self.depth.DepthEnable.as_bool() as u8,
             self.depth.DepthWriteMask.0,
             self.depth.DepthFunc.0,
-            self.depth.StencilEnable.as_bool() as u8
+            self.depth.StencilEnable.as_bool() as u8,
+            self.rasterizer.CullMode.0,
+            self.topology.0,
+            self.strip_cut.0,
+            self.samples.Count,
+            self.samples.Quality,
+            self.blend.AlphaToCoverageEnable.as_bool() as u8,
+            self.inputs.len(),
         )
     }
 
@@ -611,7 +812,12 @@ impl HostPipeline {
                     return None;
                 }
             };
-            tracing::info!(?shaders, "host pipeline");
+            if victory_shader::emit::paired_compute_enabled() {
+                // PORT-NEEDED: 本树没有 DXIL WaveSize 读取器，wave_lanes 待补。
+                tracing::info!(?shaders, paired = true, "host compute pipeline");
+            } else {
+                tracing::info!(?shaders, "host pipeline");
+            }
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: true,
@@ -655,7 +861,87 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
-                    tracing::debug!(
+                    // RUN56-2：MS 的 OSG1 与 PS 的 ISG1 逐字段对照；行数相等时
+                    // 把 PS 输入签名按 MS 输出重写后再建一次。
+                    let mut aligned: Option<ID3D12PipelineState> = None;
+                    if mesh_ps_align_enabled() {
+                        let ms = shaders.iter().find(|s| s.stage == "mesh");
+                        let ps = shaders.iter().find(|s| s.stage == "pixel");
+                        if let (Some(ms), Some(ps)) = (ms, ps) {
+                            let mc = ms.container();
+                            let pc = ps.container();
+                            let ms_rows = victory_shader::emit::signature_rows(
+                                mc,
+                                victory_shader::dxbc::FourCC::OSG1,
+                            );
+                            let ps_rows = victory_shader::emit::signature_rows(
+                                pc,
+                                victory_shader::dxbc::FourCC::ISG1,
+                            );
+                            if let (Some(mr), Some(pr)) = (ms_rows.as_ref(), ps_rows.as_ref()) {
+                                tracing::warn!(
+                                    ms_rows = mr.len(),
+                                    ms_outputs = %rows_text(mr),
+                                    ps_rows = pr.len(),
+                                    ps_inputs = %rows_text(pr),
+                                    ?shaders,
+                                    "mesh signature rows"
+                                );
+                                if mr.len() == pr.len() {
+                                    match victory_shader::emit::rewrite_input_signature(pc, mr) {
+                                        Some(newc) => {
+                                            match victory_shader::emit::translate_for(&newc, host.target()) {
+                                                Ok(nsh) => {
+                                                    let new_code = D3D12_SHADER_BYTECODE {
+                                                        pShaderBytecode: nsh.dxil.as_ptr().cast(),
+                                                        BytecodeLength: nsh.dxil.len(),
+                                                    };
+                                                    let aligned_name = format!("{name}-aligned");
+                                                    let made_again = match depth_with_bounds {
+                                                        Some(depth) => stream_pipeline(
+                                                            &host.device, &root, code(0), Some(new_code), g,
+                                                            Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, depth),
+                                                            &aligned_name, true,
+                                                        ),
+                                                        None => stream_pipeline(
+                                                            &host.device, &root, code(0), Some(new_code), g,
+                                                            Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth),
+                                                            &aligned_name, true,
+                                                        ),
+                                                    };
+                                                    match made_again {
+                                                        Ok(pso) => {
+                                                            tracing::warn!(aligned = true, ?shaders, "mesh pipeline made after aligning the pixel signature");
+                                                            aligned = Some(pso);
+                                                        }
+                                                        Err(err) => tracing::warn!(aligned = false, error = %err, ?shaders, "mesh pipeline still refused after aligning"),
+                                                    }
+                                                }
+                                                Err(err) => tracing::warn!(aligned = false, translate = %err, ?shaders, "mesh pipeline still refused after aligning"),
+                                            }
+                                        }
+                                        None => tracing::warn!(?shaders, "mesh signature align produced no container"),
+                                    }
+                                } else {
+                                    tracing::warn!(ps_rows = pr.len(), ms_rows = mr.len(), ?shaders, "rows differ; aligning not attempted");
+                                }
+                            }
+                        }
+                    }
+                    if let Some(pso) = aligned {
+                        return Some(HostPipeline {
+                            compute: false,
+                            mesh: true,
+                            pso,
+                            root,
+                            stages: bound,
+                            name: format!("{shaders:?}"),
+                            slots: 0,
+                            inputs: Vec::new(),
+                            rectangles: false,
+                        });
+                    }
+                    tracing::info!(
                         state = %g.mesh_fields(),
                         ms_bytes = code(0).BytecodeLength,
                         ps_bytes = code(1).BytecodeLength,
@@ -680,26 +966,41 @@ impl HostPipeline {
                             false,
                         ),
                     };
-                    tracing::debug!(
+                    tracing::info!(
                         mesh_only = probe.is_ok(),
                         probe_error = probe.as_ref().err().map(|p| p.code().0),
                         ?shaders,
                         "RUN18 mesh probe without pixel shader"
                     );
                     drop(probe);
-                    tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
+                    // RUN56-4：交叉创建试验（只前 6 条拒绝）。
+                    if CROSS_DONE.fetch_add(1, Ordering::Relaxed) < 6 {
+                        let ms = shaders.iter().find(|s| s.stage == "mesh");
+                        let ps = shaders.iter().find(|s| s.stage == "pixel");
+                        if let (Some(ms), Some(ps)) = (ms, ps) {
+                            cross_mesh(&host, &root, g, ms, ps, code(0), code(1), depth_with_bounds);
+                        }
+                    }
+                    tracing::warn!(error = %e, state = %g.mesh_fields(), ?shaders, "host mesh pipeline refused");
                     host.log_messages();
                     super::dump_all(shaders);
                     return None;
                 }
             };
+            for (s, _) in &stages {
+                match s.stage {
+                    "pixel" => note_good(s, false),
+                    "mesh" => note_good(s, true),
+                    _ => {}
+                }
+            }
             if MESH_MADE_LOGGED.fetch_add(1, Ordering::Relaxed) < 400 {
-                tracing::debug!(
+                tracing::info!(
                     state = %g.mesh_fields(),
                     ms_bytes = code(0).BytecodeLength,
                     ps_bytes = code(1).BytecodeLength,
                     ?shaders,
-                    "RUN18 mesh state made"
+                    "mesh made"
                 );
             }
             tracing::info!(?shaders, "host mesh pipeline");
@@ -793,12 +1094,74 @@ impl HostPipeline {
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "host pipeline refused");
+                let samples = format!("{}x{}", g.samples.Count, g.samples.Quality);
+                tracing::warn!(
+                    error = %e,
+                    ?shaders,
+                    state = %g.describe(),
+                    rts = ?&g.targets.RTFormats[..g.targets.NumRenderTargets.min(8) as usize],
+                    n_rt = g.targets.NumRenderTargets,
+                    dsv = g.depth_format.0,
+                    samples = %samples,
+                    "host pipeline refused"
+                );
+                // RUN55-7: name the desc field the driver rejects. Five
+                // read-only variants of the same description; none is kept.
+                let key = format!("{shaders:?}");
+                let fresh = VARIANT_PROBED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key);
+                if fresh {
+                    let mut v1 = desc.clone();
+                    v1.InputLayout = D3D12_INPUT_LAYOUT_DESC {
+                        pInputElementDescs: std::ptr::null(),
+                        NumElements: 0,
+                    };
+                    let mut v2 = desc.clone();
+                    v2.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    let mut v3 = desc.clone();
+                    v3.DSVFormat = DXGI_FORMAT_UNKNOWN;
+                    let mut v4 = desc.clone();
+                    v4.SampleDesc = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+                    let mut v5 = v1.clone();
+                    v5.DSVFormat = DXGI_FORMAT_UNKNOWN;
+                    for (label, v) in [
+                        ("V1 no input layout", v1),
+                        ("V2 force RTV R8G8B8A8_UNORM", v2),
+                        ("V3 dsv UNKNOWN", v3),
+                        ("V4 samples 1x0", v4),
+                        ("V5 V1+V3", v5),
+                    ] {
+                        // SAFETY: the description points at live data.
+                        let r = unsafe {
+                            host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&v)
+                        };
+                        tracing::warn!(
+                            variant = label,
+                            ok = r.is_ok(),
+                            err = %r.as_ref().err().map(|x| x.code().0).unwrap_or(0),
+                            ?shaders,
+                            "RUN55-7 variant probe"
+                        );
+                        drop(r);
+                    }
+                }
                 host.log_messages();
                 super::dump_all(shaders);
                 return None;
             }
         };
+        for (s, _) in &stages {
+            match s.stage {
+                "pixel" => note_good(s, false),
+                "mesh" => note_good(s, true),
+                _ => {}
+            }
+        }
+        if GRAPHICS_MADE_LOGGED.fetch_add(1, Ordering::Relaxed) < 400 {
+            tracing::info!(state = %g.state_fields(), ?shaders, "graphics made");
+        }
         #[cfg(feature = "diagnostics")]
         tracing::info!(?shaders, state = %g.describe(), "host pipeline");
         #[cfg(not(feature = "diagnostics"))]
@@ -898,6 +1261,224 @@ fn stream_pipeline<S, D>(
         // SAFETY: as above.
         || unsafe { device.CreatePipelineState(&desc) },
     )
+}
+
+/// RUN56-3 mesh state bisect（本轮按指令保持关闭，保留代码备后续启用）。
+#[allow(dead_code)]
+fn bisect_mesh(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    ms: D3D12_SHADER_BYTECODE,
+    ps: D3D12_SHADER_BYTECODE,
+    g: &GraphicsState,
+    depth1: Option<D3D12_DEPTH_STENCIL_DESC1>,
+) -> Vec<(&'static str, i32)> {
+    #[repr(C)]
+    struct Stream<D> {
+        root: Sub<*mut std::ffi::c_void>,
+        stages: Sub<D3D12_SHADER_BYTECODE>,
+        ps: Sub<D3D12_SHADER_BYTECODE>,
+        blend: Sub<D3D12_BLEND_DESC>,
+        mask: Sub<u32>,
+        raster: Sub<D3D12_RASTERIZER_DESC>,
+        depth: Sub<D>,
+        targets: Sub<D3D12_RT_FORMAT_ARRAY>,
+        dsv: Sub<DXGI_FORMAT>,
+        samples: Sub<DXGI_SAMPLE_DESC>,
+        topo: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+        strip: Sub<D3D12_INDEX_BUFFER_STRIP_CUT_VALUE>,
+    }
+    const NAMES: [&str; 11] = [
+        "V0 baseline",
+        "V1 ps_none",
+        "V2 dsv_unknown",
+        "V3 blend_off",
+        "V4 mask_zero",
+        "V5 rt_one",
+        "V6 rtf_28",
+        "V7 samples_1x0",
+        "V8 topo_3",
+        "V9 strip_off",
+        "V10 depth_always",
+    ];
+    let mut out = Vec::new();
+    for (v, name) in NAMES.into_iter().enumerate() {
+        let mut blend = host_blend(&g.blend, &g.targets);
+        let mut targets = g.targets;
+        let mut dsv = g.depth_format;
+        let mut samples = g.samples;
+        let mut ps_v = ps;
+        let mut topo = g.topology;
+        let mut strip = g.strip_cut;
+        match v {
+            1 => ps_v = D3D12_SHADER_BYTECODE::default(),
+            2 => dsv = DXGI_FORMAT_UNKNOWN,
+            3 => {
+                for t in blend.RenderTarget.iter_mut() {
+                    t.BlendEnable = windows::core::BOOL(0);
+                }
+            }
+            4 => {
+                for t in blend.RenderTarget.iter_mut() {
+                    t.RenderTargetWriteMask = 0;
+                }
+            }
+            5 => {
+                for f in targets.RTFormats.iter_mut().skip(1) {
+                    *f = DXGI_FORMAT_UNKNOWN;
+                }
+            }
+            6 => {
+                for f in targets.RTFormats.iter_mut() {
+                    *f = DXGI_FORMAT(28);
+                }
+            }
+            7 => samples = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            8 => topo = D3D12_PRIMITIVE_TOPOLOGY_TYPE(3),
+            9 => strip = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
+            _ => {}
+        }
+        macro_rules! attempt {
+            ($depth:expr) => {{
+                let mut stream = Stream {
+                    root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+                    stages: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
+                    ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps_v),
+                    blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend),
+                    mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
+                    raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+                    depth: $depth,
+                    targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets),
+                    dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, dsv),
+                    samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, samples),
+                    topo: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, topo),
+                    strip: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE, strip),
+                };
+                let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+                    SizeInBytes: size_of_val(&stream),
+                    pPipelineStateSubobjectStream: (&raw mut stream).cast(),
+                };
+                match device.cast::<ID3D12Device2>() {
+                    // SAFETY: whole subobjects pointing at live data.
+                    Ok(dev2) => unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(&desc) }
+                        .err()
+                        .map(|e| e.code().0)
+                        .unwrap_or(0),
+                    Err(_) => -1,
+                }
+            }};
+        }
+        let hr = match depth1 {
+            Some(mut d) => {
+                if v == 10 {
+                    d.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+                }
+                attempt!(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, d))
+            }
+            None if v == 10 => {
+                let mut d = g.depth;
+                d.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+                attempt!(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, d))
+            }
+            None => attempt!(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth)),
+        };
+        tracing::warn!(variant = name, hr, "mesh state bisect");
+        out.push((name, hr));
+    }
+    out
+}
+
+/// RUN56-3 graphics state bisect（本轮按指令保持关闭）。
+#[allow(dead_code)]
+fn bisect_graphics(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    vs: D3D12_SHADER_BYTECODE,
+    ps: D3D12_SHADER_BYTECODE,
+    g: &GraphicsState,
+) -> Vec<(&'static str, i32)> {
+    const NAMES: [&str; 11] = [
+        "V0 baseline",
+        "V1 ps_none",
+        "V2 dsv_unknown",
+        "V3 blend_off",
+        "V4 mask_zero",
+        "V5 rt_one",
+        "V6 rtf_28",
+        "V7 samples_1x0",
+        "V8 topo_3",
+        "V9 strip_off",
+        "V10 depth_always",
+    ];
+    let mut out = Vec::new();
+    for (v, name) in NAMES.into_iter().enumerate() {
+        let mut blend = host_blend(&g.blend, &g.targets);
+        let mut raster = g.rasterizer;
+        let mut targets = g.targets;
+        let mut dsv = g.depth_format;
+        let mut samples = g.samples;
+        let mut ps_v = ps;
+        let mut topo = g.topology;
+        let mut strip = g.strip_cut;
+        let mut depth = g.depth;
+        match v {
+            1 => ps_v = D3D12_SHADER_BYTECODE::default(),
+            2 => dsv = DXGI_FORMAT_UNKNOWN,
+            3 => {
+                for t in blend.RenderTarget.iter_mut() {
+                    t.BlendEnable = windows::core::BOOL(0);
+                }
+            }
+            4 => {
+                for t in blend.RenderTarget.iter_mut() {
+                    t.RenderTargetWriteMask = 0;
+                }
+            }
+            5 => {
+                for f in targets.RTFormats.iter_mut().skip(1) {
+                    *f = DXGI_FORMAT_UNKNOWN;
+                }
+            }
+            6 => {
+                for f in targets.RTFormats.iter_mut() {
+                    *f = DXGI_FORMAT(28);
+                }
+            }
+            7 => samples = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            8 => topo = D3D12_PRIMITIVE_TOPOLOGY_TYPE(3),
+            9 => strip = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
+            10 => depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS,
+            _ => {}
+        }
+        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            // SAFETY: a borrowed pointer the description never releases.
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            VS: vs,
+            PS: ps_v,
+            InputLayout: D3D12_INPUT_LAYOUT_DESC {
+                pInputElementDescs: g.inputs.as_ptr(),
+                NumElements: g.inputs.len() as u32,
+            },
+            IBStripCutValue: strip,
+            PrimitiveTopologyType: topo,
+            BlendState: blend,
+            SampleMask: g.sample_mask,
+            RasterizerState: raster,
+            DepthStencilState: depth,
+            NumRenderTargets: targets.NumRenderTargets,
+            RTVFormats: targets.RTFormats,
+            DSVFormat: dsv,
+            SampleDesc: samples,
+            ..Default::default()
+        };
+        // SAFETY: the description points at live data.
+        let r = unsafe { device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc) };
+        let hr = r.as_ref().err().map(|e| e.code().0).unwrap_or(0);
+        tracing::warn!(variant = name, hr, "graphics state bisect");
+        drop(r);
+        out.push((name, hr));
+    }
+    out
 }
 
 /// The bytes of shader code (none for an absent stage).

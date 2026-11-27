@@ -154,9 +154,20 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         let runs: VecDeque<_> = lists.iter().flat_map(|&l| crate::list::submitted(l)).collect();
+        // RUN56-9：先取每列表的 work 合计（只读），再按原顺序提交。
+        let frame = crate::queue::presented() + 1;
+        let works: Vec<u32> = runs
+            .iter()
+            .map(|l| u32::try_from(l.work()).unwrap_or(u32::MAX))
+            .collect();
         queue(this)
             .timeline
             .submit(Op::Lists(Box::new(Submission { host, runs })));
+        crate::stopwatch::record_execute(frame, works.len() as u32, works);
+        crate::trace::first_execute(frame);
+        crate::trace::note_arg("execute", count);
+        // RUN56-11：提交后只读轮询设备移除。
+        crate::host::poll_device_removed("execute", count);
         return;
     }
     static ONCE: AtomicBool = AtomicBool::new(false);
@@ -287,6 +298,16 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
+/// RUN56-6：present/第二层查找的全量计数（累计，不清零）。
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
+static WITH_TWO: AtomicU64 = AtomicU64::new(0);
+static SECOND_FOUND: AtomicU64 = AtomicU64::new(0);
+static SECOND_MISSING: AtomicU64 = AtomicU64::new(0);
+/// 「第二层没找到」的首条告警只打一次。
+static MISSING_WARNED: std::sync::Once = std::sync::Once::new();
+/// 没找到时打印候选字的最大次数。
+static WORDS_LOGGED: AtomicU32 = AtomicU32::new(0);
+
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
@@ -337,10 +358,42 @@ extern "system" fn present(
     #[allow(unused_mut)]
     let mut over: Option<object::Ref> = None;
     #[cfg(windows)]
-    if planes > 1 && !plane_parameters.is_null() {
-        over = second_plane(plane_parameters).map(object::Ref::new);
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::info!(planes, found = over.is_some(), "several planes presented"));
+    {
+        PRESENTS.fetch_add(1, Ordering::Relaxed);
+        if planes > 1 && !plane_parameters.is_null() {
+            over = second_plane(plane_parameters).map(object::Ref::new);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::info!(planes, found = over.is_some(), "several planes presented"));
+            WITH_TWO.fetch_add(1, Ordering::Relaxed);
+            if over.is_some() {
+                SECOND_FOUND.fetch_add(1, Ordering::Relaxed);
+            } else {
+                SECOND_MISSING.fetch_add(1, Ordering::Relaxed);
+                MISSING_WARNED.call_once(|| {
+                    tracing::warn!(planes, first = ?plane_parameters, "second plane not found");
+                });
+                if WORDS_LOGGED.fetch_add(1, Ordering::Relaxed) < 3 {
+                    // SAFETY: the title passes plane descriptions.
+                    let base = unsafe { (*plane_parameters).token };
+                    let mut words = Vec::with_capacity(29);
+                    for offset in (24..=256).step_by(8) {
+                        let mut word = 0u64;
+                        let ok = crate::host::read_into(
+                            plane_parameters.cast::<u8>().wrapping_add(offset),
+                            // SAFETY: `word` is a live u64; 8 bytes.
+                            unsafe { std::slice::from_raw_parts_mut((&mut word as *mut u64).cast::<u8>(), 8) },
+                        );
+                        words.push(ok.then_some(word).unwrap_or(0));
+                    }
+                    tracing::warn!(
+                        base = %format!("{base:#x}"),
+                        words = ?words.iter().map(|w| format!("{w:#x}")).collect::<Vec<_>>(),
+                        planes,
+                        "second plane not found; words at the offsets"
+                    );
+                }
+            }
+        }
     }
     if planes > 0
         // SAFETY: the title passes `planes` plane descriptions.
@@ -352,16 +405,79 @@ extern "system" fn present(
         let resource = unsafe { *plane.resources };
         shown = (!resource.is_null()).then(|| object::Ref::new(resource));
     }
+    // RUN56-8：只登记两个平面资源的裸指针与尺寸（只读）。
+    #[cfg(windows)]
+    {
+        let first = shown.as_ref().map(object::Ref::get).unwrap_or(std::ptr::null()) as usize;
+        let second = over.as_ref().map(object::Ref::get).unwrap_or(std::ptr::null()) as usize;
+        crate::planes::note_presented(first, second);
+        for (slot, ptr) in [first, second].into_iter().enumerate() {
+            let this = ptr as *const object::Object;
+            if let Some(t) = crate::resource::host_resource(this) {
+                // SAFETY: a live texture.
+                let d = unsafe { t.GetDesc() };
+                crate::planes::plane_desc(slot, d.Width, d.Height, d.Format.0);
+                crate::planes::note_alias(slot, crate::planes::resource_ptr(t));
+            }
+        }
+    }
+    // RUN56-10：present 调用标记 + 每 256 帧的窗口状态（只读）。
+    #[cfg(windows)]
+    {
+        crate::trace::note_arg("present", planes);
+        let at = crate::queue::presented();
+        if at % 256 == 0
+            && let Some(hwnd) = crate::host::title_window()
+        {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible,
+            };
+            let fg = unsafe { GetForegroundWindow() };
+            let mut rect = windows::Win32::Foundation::RECT::default();
+            let have_rect = unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok();
+            tracing::info!(
+                frame = at,
+                foreground = fg == hwnd,
+                iconic = unsafe { IsIconic(hwnd) }.as_bool(),
+                visible = unsafe { IsWindowVisible(hwnd) }.as_bool(),
+                size = %if have_rect {
+                    format!("{}x{}", rect.right - rect.left, rect.bottom - rect.top)
+                } else {
+                    "?".to_string()
+                },
+                "window state"
+            );
+        }
+    }
     // After the work the queue holds back.
     queue(this)
         .timeline
         .submit(Op::Work(Box::new(move || show(shown, over))));
+    // RUN56-11：present 末尾只读轮询设备移除。
+    #[cfg(windows)]
+    crate::host::poll_device_removed("present", planes);
     S_OK
 }
 
 /// Shows a frame.
 fn show(shown: Option<object::Ref>, over: Option<object::Ref>) {
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::capture::finish_planes();
+    // RUN56-9：每 64 帧窗口（函数内部判断）。
+    #[cfg(windows)]
+    crate::stopwatch::window_report(frame);
+    if frame % 512 == 0 {
+        tracing::info!(
+            presents = PRESENTS.load(Ordering::Relaxed),
+            with_two = WITH_TWO.load(Ordering::Relaxed),
+            found = SECOND_FOUND.load(Ordering::Relaxed),
+            missing = SECOND_MISSING.load(Ordering::Relaxed),
+            "planes presented so far"
+        );
+        #[cfg(windows)]
+        crate::planes::report(frame, false);
+    }
     #[cfg(windows)]
     crate::shadow::sweep(frame);
     if frame.is_power_of_two() {
@@ -411,6 +527,26 @@ fn show(shown: Option<object::Ref>, over: Option<object::Ref>) {
         }
         return;
     }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some((layer, mode)) = crate::capture::scene_layer(frame)
+        && let Some(host) = crate::host::host()
+    {
+        let state = crate::host::legal_state(&layer.texture, layer.state.load(Ordering::Relaxed));
+        let title = shown.as_ref().map(object::Ref::get);
+        if let (2, Some(resource)) = (mode, title)
+            && let Some(over) = crate::resource::host_resource(resource)
+        {
+            let before =
+                crate::resource::host_transition(resource, 0x800).map_or(0x800, |(_, b)| b);
+            let _ = host.present_over(Some((&layer.texture, state)), (over, before), frame);
+        } else {
+            if frame % 32 == 1 {
+                tracing::info!(target: "victory_gpu::rtv4k", frame, "scene layer shown");
+            }
+            let _ = host.present(&layer.texture, state, frame);
+        }
+        return;
+    }
     #[cfg(windows)]
     if let Some(over) = plane(over.as_ref())
         && let Some(host) = crate::host::host()
@@ -426,6 +562,20 @@ fn show(shown: Option<object::Ref>, over: Option<object::Ref>) {
         const COPY_SOURCE: u32 = 0x800;
         let state = crate::resource::host_transition(resource, COPY_SOURCE)
             .map_or(COPY_SOURCE, |(_, before)| before);
+        #[cfg(feature = "diagnostics")]
+        if frame % 32 == 1 {
+            // SAFETY: a live resource.
+            let d = unsafe { texture.GetDesc() };
+            if d.Width == 3840 && d.Height == 2160 {
+                tracing::info!(
+                    target: "victory_gpu::rtv4k",
+                    frame,
+                    src_guest = format_args!("{:#x}", resource as usize),
+                    src_fmt = d.Format.0,
+                    "present reads 4K"
+                );
+            }
+        }
         let shown = host.present(texture, state, frame);
         crate::resource::host_transition(resource, state);
         #[cfg(feature = "diagnostics")]

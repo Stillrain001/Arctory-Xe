@@ -399,6 +399,75 @@ pub(crate) fn hash(data: &[u8]) -> [u8; 16] {
     out
 }
 
+/// 只读解析一个签名 part（`ISG1`/`OSG1`/`PSG1`）的行。每行返回
+/// `(名字, 寄存器/下标, 掩码, 插值模式, 语义 kind, 分量类型)`。
+pub fn signature_rows(
+    container: &[u8],
+    part: crate::dxbc::FourCC,
+) -> Option<Vec<(String, u32, u32, u8, u8, u8)>> {
+    let c = crate::dxbc::Container::parse(container).ok()?;
+    let data = c.part(part)?.data;
+    let rows = super::signature(data).ok()?;
+    Some(
+        rows.iter()
+            .map(|e| {
+                (
+                    e.part_name().to_string(),
+                    e.row.unwrap_or(u32::MAX),
+                    u32::from(e.mask()),
+                    e.interp,
+                    e.kind,
+                    e.comp,
+                )
+            })
+            .collect(),
+    )
+}
+
+/// 把 PS 容器的 `ISG1` 行按 MS 的 `OSG1` 行重写（仅当两边行数相等）。
+/// 只替换 `ISG1` 数据段，其余 part 字节不动；DXIL bitcode 里对输入寄存器的
+/// 引用不改（本轮允许的近似）。
+pub fn rewrite_input_signature(
+    container: &[u8],
+    ms_outputs: &[(String, u32, u32, u8, u8, u8)],
+) -> Option<Vec<u8>> {
+    let c = crate::dxbc::Container::parse(container).ok()?;
+    let isg1 = c.part(crate::dxbc::FourCC::ISG1)?;
+    let rows = super::signature(isg1.data).ok()?;
+    if rows.len() != ms_outputs.len() {
+        return None;
+    }
+    // 用 MS 行的字段重建 PS 输入行；名字走系统值规范拼写（`part_name`）。
+    let elements: Vec<SigElement> = ms_outputs
+        .iter()
+        .map(|(name, reg, mask, interp, kind, comp)| {
+            let mask = *mask as u8;
+            SigElement {
+                name: name.clone(),
+                index: *reg,
+                kind: *kind,
+                comp: *comp,
+                interp: *interp,
+                row: if *reg == u32::MAX { None } else { Some(*reg) },
+                col: mask.trailing_zeros() as u8,
+                cols: mask.count_ones() as u8,
+                usage: 0,
+                half: false,
+            }
+        })
+        .collect();
+    let new_isg1 = signature(&elements, true);
+    let mut parts: Vec<(&[u8; 4], &[u8])> = Vec::with_capacity(c.parts.len());
+    for p in &c.parts {
+        if p.fourcc == crate::dxbc::FourCC::ISG1 {
+            parts.push((&p.fourcc.0, &new_isg1));
+        } else {
+            parts.push((&p.fourcc.0, p.data));
+        }
+    }
+    Some(build(&parts))
+}
+
 fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
     const S: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
     let x: Vec<u32> = block

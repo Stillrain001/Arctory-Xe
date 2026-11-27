@@ -39,6 +39,12 @@ pub mod list;
 #[cfg(windows)]
 mod memwait;
 #[cfg(windows)]
+mod planes;
+#[cfg(windows)]
+mod stopwatch;
+#[cfg(windows)]
+mod trace;
+#[cfg(windows)]
 mod memory;
 mod timeline;
 pub mod memstat;

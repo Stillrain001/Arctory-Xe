@@ -18,7 +18,7 @@ use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
 use crate::resource::{Address, CODE, Resources, Role, Site, Source};
-use crate::structure::{Atom, Bool, LaneExit, Structured};
+use crate::structure_wide::{Atom, Bool, LaneExit, Structured};
 
 type Why = &'static str;
 
@@ -127,7 +127,7 @@ pub(crate) struct Parts<'a> {
     /// The wave sizes the host runs.
     pub target: super::Target,
     /// Run the program as the console does (see [`CONSOLE_FLOW`]); `st`
-    /// is then [`crate::structure::structure_console`]'s.
+    /// is then [`crate::structure_wide::structure_console`]'s.
     pub console_cf: bool,
     /// Never ask for the console flow: the per-lane form or nothing (what
     /// a program falls back to when the console flow cannot lower it).
@@ -141,8 +141,25 @@ thread_local! {
     pub(crate) static AUDIT_OFFSET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    /// Set by [`with_paired`] while a program is lowered in paired wave64 mode.
+    static PAIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with [`PAIRED`] set, restoring the previous value on drop.
+pub(super) fn with_paired<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PAIRED.set(self.0);
+        }
+    }
+    let _reset = Reset(PAIRED.replace(true));
+    f()
+}
+
 /// What [`lower`] stops with when a program should run as the console runs
-/// it: lower it again from [`crate::structure::structure_console`] with
+/// it: lower it again from [`crate::structure_wide::structure_console`] with
 /// [`Parts::console_cf`]. Every lane of a console wave then runs every
 /// block, branches are the console's (taken wave-wide) and EXEC guards the
 /// vector instructions. Two kinds of program ask for it:
@@ -503,6 +520,9 @@ struct Lower<'a> {
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
+    /// Start/end DXIL block pairs around the LDS instructions of a paired
+    /// (`with_paired`) lowering; filled only when [`PAIRED`] is set.
+    lane_regions: Vec<(usize, usize)>,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
     wide_lds: bool,
@@ -1229,6 +1249,17 @@ impl<'a> Lower<'a> {
             } else if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
+            if PAIRED.get()
+                && x.native.wave64
+                && !x.target.runs(64)
+            {
+                // Paired mode lowers the console wave as its 64-lane form;
+                // `bitcode::paired::run` then folds it into two 32-lane waves.
+                console_lanes = true;
+                split = false;
+                wants_console_flow = false;
+                s.wave_size = Some(wave);
+            }
         }
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
@@ -1309,6 +1340,7 @@ impl<'a> Lower<'a> {
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
+            lane_regions: Vec::new(),
             writes_uavs,
             wide_lds,
             src0: None,
@@ -1847,7 +1879,7 @@ impl<'a> Lower<'a> {
         if self.mask_data == MaskData::None {
             return Err("a wave reduction in a mesh shader");
         }
-        if self.split {
+        if self.split && !PAIRED.get() {
             return Err("a wave reduction in a wave64 program split in halves");
         }
         let c = self.cur;
@@ -1963,6 +1995,7 @@ impl<'a> Lower<'a> {
         }
         if let Some(n) = self.s.wave_size
             && !self.x.target.runs(n)
+            && !PAIRED.get()
         {
             // shortcut: no form of these lanes on the host's wave size yet
             // (two 32-lane waves standing for one console wave64 need the
@@ -2068,7 +2101,22 @@ impl<'a> Lower<'a> {
             }
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
+                let before = self.cur;
+                if PAIRED.get()
+                    && matches!(p.blocks[b].insts[i].fields, Fields::Ds { .. })
+                {
+                    // A single physical wave issues both halves of an LDS
+                    // access. Finish the preceding access before a lane can
+                    // read a word that its partner wrote.
+                    let fence = self.s.m.i32(8);
+                    self.s.op(before, "barrier", Attr::NoDuplicate, self.s.t.void, 80, &[fence]);
+                }
                 self.inst(b, i)?;
+                if PAIRED.get()
+                    && before != self.cur
+                {
+                    self.lane_regions.push((before, self.cur));
+                }
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     self.section(b, i, end)?;
                     i = end;
@@ -2089,6 +2137,10 @@ impl<'a> Lower<'a> {
         }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
+        if PAIRED.get() {
+            super::bitcode::paired::run(&mut self.s, &self.lane_regions, &self.tail)
+                .map_err(|why| unsupported(0, why))?;
+        }
         Ok(user_data)
     }
 
@@ -3049,7 +3101,7 @@ impl<'a> Lower<'a> {
             self.ballots.insert(lo, xy);
             return Ok(xy);
         }
-        if self.split {
+        if self.split && !PAIRED.get() {
             return Err("a lane mask read whole in a wave64 program split in halves");
         }
         if !self.x.st.active.contains(&lo) {
@@ -4677,7 +4729,7 @@ impl<'a> Lower<'a> {
             // Each lane reads the data of the lane it names (times 4): 0 if
             // that one does not run this.
             self.cross_lane(false)?;
-            if self.split {
+            if self.split && !PAIRED.get() {
                 return Err("a lane permutation in a wave64 program split in halves");
             }
             let at = self.vgprs(inst, addr.as_ref().ok_or("a permutation address")?, 1)?[0];
@@ -7178,8 +7230,15 @@ impl<'a> Lower<'a> {
         let table = self.s.stride_table_handle();
         // A root view has no bounds: a wild index would read past the table.
         let slot = if super::limits_indices() || from != 0 {
-            let (i32t, last) = (self.s.t.i32, self.s.m.i32(super::OWN_SLOTS - 1));
-            self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last])
+            let limit = super::index_limit();
+            let const_orig = self.s.m.int_value(slot).map(|v| v as u32);
+            let (i32t, last) = (self.s.t.i32, self.s.m.i32(limit));
+            let clamped = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+            super::note_clamp_emitted();
+            if let Some(orig) = const_orig {
+                super::note_clamp_const(orig, limit);
+            }
+            clamped
         } else {
             slot
         };
@@ -13048,7 +13107,7 @@ mod tests {
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
-    use crate::{ShaderError, io, ir, resource, structure};
+    use crate::{ShaderError, io, ir, resource, structure_wide};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
@@ -13134,7 +13193,7 @@ mod tests {
         };
         let io = io::raise(&p, &native)?;
         let res = resource::track(&p, &native.layout, native.stage)?;
-        let st = structure::structure(&p)?;
+        let st = structure_wide::structure(&p)?;
         let target = SigElement {
             name: "SV_Target".into(),
             index: 0,
@@ -13221,7 +13280,7 @@ mod tests {
         let p = ir::build(&native.code, wave64, 256).unwrap();
         let res = resource::track(&p, &native.layout, native.stage)?;
         let io = io::raise(&p, &native).unwrap();
-        let st = structure::structure(&p).unwrap();
+        let st = structure_wide::structure(&p).unwrap();
         lower(&Parts {
             psv: None,
             native: &native,
@@ -14152,7 +14211,7 @@ mod tests {
         let p = crate::ir::build(&native.code, native.wave64, native.vgprs)?;
         let res = crate::resource::track(&p, &native.layout, native.stage)?;
         let io = crate::io::raise(&p, &native)?;
-        let st = crate::structure::structure(&p)?;
+        let st = crate::structure_wide::structure(&p)?;
         let target = SigElement {
             name: "SV_Target".into(),
             index: 0,
@@ -14244,7 +14303,7 @@ mod tests {
         let p = ir::build(&native.code, false, 8).unwrap();
         let res = resource::track(&p, &native.layout, native.stage).unwrap();
         let io = io::raise(&p, &native).unwrap();
-        let st = structure::structure(&p).unwrap();
+        let st = structure_wide::structure(&p).unwrap();
         let parts = Parts {
             native: &native,
             p: &p,
@@ -14326,7 +14385,7 @@ mod tests {
         let p = ir::build(&native.code, false, native.vgprs).unwrap();
         let res = resource::track(&p, &native.layout, native.stage).unwrap();
         let io = io::raise(&p, &native).unwrap();
-        let st = structure::structure(&p).unwrap();
+        let st = structure_wide::structure(&p).unwrap();
         lower(&Parts {
             native: &native,
             p: &p,
@@ -14422,7 +14481,7 @@ mod tests {
         let p = ir::build(&native.code, false, native.vgprs).unwrap();
         let res = resource::track(&p, &native.layout, native.stage).unwrap();
         let io = io::raise(&p, &native).unwrap();
-        let st = structure::structure(&p).unwrap();
+        let st = structure_wide::structure(&p).unwrap();
         let lowered = lower(&Parts {
             native: &native,
             p: &p,
@@ -14653,7 +14712,7 @@ mod tests {
             let p = ir::build(&native.code, false, 8).unwrap();
             let res = resource::track(&p, &native.layout, native.stage).unwrap();
             let io = io::raise(&p, &native).unwrap();
-            let st = structure::structure(&p).unwrap();
+            let st = structure_wide::structure(&p).unwrap();
             lower(&Parts {
                 native: &native,
                 p: &p,
@@ -14742,7 +14801,7 @@ mod tests {
             let p = ir::build(&native.code, false, 4).unwrap();
             let res = resource::track(&p, &native.layout, native.stage).unwrap();
             let io = io::raise(&p, &native).unwrap();
-            let st = structure::structure(&p).unwrap();
+            let st = structure_wide::structure(&p).unwrap();
             let out = lower(&Parts {
                 native: &native,
                 p: &p,
@@ -14814,7 +14873,7 @@ mod tests {
             let p = ir::build(&native.code, false, 4).unwrap();
             let res = resource::track(&p, &native.layout, native.stage).unwrap();
             let io = io::raise(&p, &native).unwrap();
-            let st = structure::structure(&p).unwrap();
+            let st = structure_wide::structure(&p).unwrap();
             lower(&Parts {
                 native: &native,
                 p: &p,
@@ -14886,7 +14945,7 @@ mod tests {
             let p = ir::build(&native.code, false, 4).unwrap();
             let res = resource::track(&p, &native.layout, native.stage).unwrap();
             let io = io::raise(&p, &native).unwrap();
-            let st = structure::structure(&p).unwrap();
+            let st = structure_wide::structure(&p).unwrap();
             lower(&Parts {
                 native: &native,
                 p: &p,
@@ -14953,7 +15012,7 @@ mod tests {
             let p = ir::build(&native.code, false, 4).unwrap();
             let res = resource::track(&p, &native.layout, native.stage).unwrap();
             let io = io::raise(&p, &native).unwrap();
-            let st = structure::structure(&p).unwrap();
+            let st = structure_wide::structure(&p).unwrap();
             lower(&Parts {
                 native: &native,
                 p: &p,
@@ -15034,7 +15093,7 @@ mod select_tests {
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
             };
             let p = crate::ir::build(&native.code, wave64, native.vgprs).unwrap();
-            let st = crate::structure::structure(&p).unwrap();
+            let st = crate::structure_wide::structure(&p).unwrap();
             let io = crate::io::raise(&p, &native).unwrap();
             let res = crate::resource::track(&p, &native.layout, native.stage).unwrap();
             let shader = emit(&c, &native, &p, &st, &io, &res, crate::emit::Target::ANY).unwrap();

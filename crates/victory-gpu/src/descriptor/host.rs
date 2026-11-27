@@ -513,6 +513,9 @@ pub(crate) fn near_heaps(va: u64) -> String {
 /// tiers 1 and 2; tier 3 hardware may take more.
 const PORTABLE_VIEWS: u32 = 1_000_000;
 
+/// What an uncapped host accepts (`VIEW_SLOTS` rounded to a power of two).
+const UNCAPPED_VIEWS: u32 = 2_097_152;
+
 /// Slots past the title's in a view heap, for tables a draw needs made
 /// afresh (constant buffers copied per draw). A list holds the slots it
 /// took until it is reset (its submissions have run) or released. A world
@@ -603,6 +606,82 @@ fn same_ranges(a: &SlotUse, b: &SlotUse) -> bool {
         && a.retained.as_ref().map(Interface::as_raw) == b.retained.as_ref().map(Interface::as_raw)
 }
 
+/// RUN29: where a made slot's time goes, in two buckets: a slot that had no
+/// `uses` entry yet (new) and one that had (again). Nanoseconds in segments
+/// 0..5 (resolve, addr, first, slot, find), then rest, total, count.
+static SLOT_NEW: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static SLOT_AGAIN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static SLOT_NOT_BUFFER: AtomicU64 = AtomicU64::new(0);
+static SLOT_STALE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "diagnostics")]
+struct SlotProbe {
+    bucket: usize,
+    entry: std::time::Instant,
+    last: std::time::Instant,
+    seg: [u64; 6],
+    done: bool,
+}
+
+#[cfg(feature = "diagnostics")]
+impl SlotProbe {
+    fn new(had_use: bool) -> Self {
+        let now = std::time::Instant::now();
+        Self { bucket: usize::from(had_use), entry: now, last: now, seg: [0; 6], done: false }
+    }
+
+    fn mark(&mut self, seg: usize) {
+        let now = std::time::Instant::now();
+        self.seg[seg] = self.seg[seg].saturating_add((now - self.last).as_nanos() as u64);
+        self.last = now;
+    }
+
+    fn end(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        let total = (std::time::Instant::now() - self.entry).as_nanos() as u64;
+        let sum: u64 = self.seg[..5].iter().sum();
+        let table = if self.bucket == 0 { &SLOT_NEW } else { &SLOT_AGAIN };
+        for (i, v) in self.seg[..5].iter().enumerate() {
+            table[i].fetch_add(*v, Ordering::Relaxed);
+        }
+        table[5].fetch_add(total.saturating_sub(sum), Ordering::Relaxed);
+        table[6].fetch_add(total, Ordering::Relaxed);
+        table[7].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Per-frame, per-slot µs of the two buckets and the two early returns,
+/// since the last call (the frame line's five seconds).
+pub(crate) fn slot_report(frames: f64) -> String {
+    fn text(tag: &str, table: &[AtomicU64; 8], frames: f64) -> String {
+        let [r, a, f, s, d, rest, total, count] =
+            [0, 1, 2, 3, 4, 5, 6, 7].map(|i| table[i].swap(0, Ordering::Relaxed));
+        let per = |ns: u64| ns as f64 / 1e3 / (count.max(1) as f64);
+        format!(
+            "; slot made {tag} {:.0}/frame {:.1} ms = resolve {:.1} | addr {:.1} | first {:.1} \
+             | slot {:.1} | find {:.1} | rest {:.1} (us/slot)",
+            count as f64 / frames,
+            total as f64 / 1e3 / frames,
+            per(r),
+            per(a),
+            per(f),
+            per(s),
+            per(d),
+            per(rest)
+        )
+    }
+    format!(
+        "{}{}; not buffer {:.0}/frame; stale {:.0}/frame; VEH 未取得",
+        text("new", &SLOT_NEW, frames),
+        text("again", &SLOT_AGAIN, frames),
+        SLOT_NOT_BUFFER.swap(0, Ordering::Relaxed) as f64 / frames,
+        SLOT_STALE.swap(0, Ordering::Relaxed) as f64 / frames
+    )
+}
+
 fn plan_note(part: usize, started: std::time::Instant, walked: usize, found: usize) {
     let n = &PLAN_NOTES[part];
     n[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -666,9 +745,42 @@ pub(crate) fn plan_report(frames: f64) -> (String, String) {
     (text, short)
 }
 
+/// 探测主机能建多大的 shader-visible CBV/SRV/UAV 堆（只建一次、立刻释放），
+/// 并把「堆顶空槽」告诉着色器翻译侧。越界读描述符在 NVIDIA 上会挂、在 AMD 上
+/// 会摘设备；未设上限时翻译侧沿用老的常量钳制。
+pub(crate) fn probe_view_limit() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Some(host) = host() else { return };
+        let fits = |count: u32| -> bool {
+            // SAFETY: plain heap creation; the heap is released at once.
+            let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
+                host.device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: count,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+            };
+            made.is_ok()
+        };
+        let accepted = if fits(UNCAPPED_VIEWS) {
+            UNCAPPED_VIEWS
+        } else {
+            PORTABLE_VIEWS
+        };
+        tracing::info!(accepted, "host view heap limit probe");
+        victory_shader::emit::set_view_heap_limit(accepted - 1);
+    });
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
+        if !sampler {
+            probe_view_limit();
+        }
         let kind = if sampler {
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
         } else {
@@ -717,21 +829,39 @@ impl HostHeap {
         let wanted = count;
         let (heap, count, extra) = match make(count + extra) {
             Ok(heap) => (heap, count, extra),
-            Err(e) if !sampler && count + extra + crate::memory::SLOTS > PORTABLE_VIEWS => {
-                // shortcut: descriptors past the host's limit are left out;
-                // draw::tables now remaps the root tables that reach them.
-                tracing::warn!(
-                    error = %e,
-                    wanted,
-                    made = PORTABLE_VIEWS - DYNAMIC_CAPPED,
-                    lost = wanted + DYNAMIC_CAPPED - PORTABLE_VIEWS,
-                    "host view heap capped at {PORTABLE_VIEWS}"
-                );
-                (
-                    make(PORTABLE_VIEWS - crate::memory::SLOTS).ok()?,
-                    PORTABLE_VIEWS - DYNAMIC_CAPPED - crate::memory::SLOTS,
-                    DYNAMIC_CAPPED,
-                )
+            Err(_e) if !sampler && count + extra + crate::memory::SLOTS > PORTABLE_VIEWS => {
+                // First ask for a heap that still holds every title index plus
+                // the small dynamic reserve.
+                let generous = count + DYNAMIC_CAPPED + crate::memory::SLOTS;
+                match create(generous) {
+                    Ok(heap) => {
+                        tracing::warn!(
+                            made = generous,
+                            wanted,
+                            portable = PORTABLE_VIEWS,
+                            "host view heap over the portable cap"
+                        );
+                        (heap, count, generous - count)
+                    }
+                    Err(e2) => {
+                        // shortcut: descriptors past the host's limit are left out;
+                        // draw::tables now remaps the root tables that reach them.
+                        tracing::warn!(
+                            error = %e2,
+                            wanted,
+                            made = PORTABLE_VIEWS - DYNAMIC_CAPPED,
+                            lost = wanted + DYNAMIC_CAPPED - PORTABLE_VIEWS,
+                            "host view heap capped at {PORTABLE_VIEWS}"
+                        );
+                        let count = PORTABLE_VIEWS - DYNAMIC_CAPPED - crate::memory::SLOTS;
+                        victory_shader::emit::set_view_heap_limit(count - 1);
+                        (
+                            make(PORTABLE_VIEWS - crate::memory::SLOTS).ok()?,
+                            count,
+                            DYNAMIC_CAPPED,
+                        )
+                    }
+                }
             }
             Err(e) => {
                 tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
@@ -758,7 +888,23 @@ impl HostHeap {
                 host.device.GetDescriptorHandleIncrementSize(kind),
             )
         };
-        tracing::info!(count, extra, sampler, "host descriptor heap");
+        // SAFETY: `heap` is alive and shader-visible for this whole function.
+        let total = unsafe { heap.GetDesc() }.NumDescriptors;
+        tracing::info!(
+            count,
+            extra,
+            sampler,
+            total,
+            limit = victory_shader::emit::view_heap_limit(),
+            "host descriptor heap"
+        );
+        if total < victory_shader::emit::VIEW_SLOTS {
+            tracing::warn!(
+                total,
+                need = victory_shader::emit::VIEW_SLOTS,
+                "host view heap still short"
+            );
+        }
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
         GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
@@ -2075,15 +2221,43 @@ impl HostHeap {
     /// Materializes bindless slot `index` from its view `(vi, generation)`
     /// and finds what it reads and writes; `None` if the slot is no longer
     /// one for bindless access (its view went stale, or is not of a buffer).
-    fn use_slot(&self, index: u32, (vi, generation): (u32, u32)) -> Option<SlotUse> {
+    fn use_slot(&self, index: u32, view: (u32, u32)) -> Option<SlotUse> {
+        #[cfg(feature = "diagnostics")]
+        {
+            let had = self
+                .bindless
+                .try_lock()
+                .map(|b| b.uses.contains_key(&index))
+                .unwrap_or(false);
+            let mut probe = SlotProbe::new(had);
+            let out = self.use_slot_marked(index, view, &mut probe);
+            probe.end();
+            out
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            self.use_slot_marked(index, view)
+        }
+    }
+
+    fn use_slot_marked(
+        &self,
+        index: u32,
+        (vi, generation): (u32, u32),
+        #[cfg(feature = "diagnostics")] probe: &mut SlotProbe,
+    ) -> Option<SlotUse> {
         use windows::core::Interface;
         let Some(view) = view_at(vi, generation) else {
+            SLOT_STALE.fetch_add(1, Ordering::Relaxed);
             self.clear_stale_slot(index);
             return None;
         };
         if !view.is_buffer() {
+            SLOT_NOT_BUFFER.fetch_add(1, Ordering::Relaxed);
             return None;
         }
+        #[cfg(feature = "diagnostics")]
+        probe.mark(0);
         let unmapped = |view: &View, address: u64, len: u64| {
             self.set_unmapped_null(index, view);
             Some(SlotUse {
@@ -2100,6 +2274,8 @@ impl HostHeap {
                 if !valid_title_address(address, u64::from(capped)) {
                     return unmapped(&view, address, u64::from(capped));
                 }
+                #[cfg(feature = "diagnostics")]
+                probe.mark(1);
                 let (mut reads, mut bounces) = (Vec::new(), Vec::new());
                 match self.materialize_bindless_cbv(
                     index,
@@ -2112,6 +2288,8 @@ impl HostHeap {
                     Some(res) => slot.retained = Some(res),
                     None => return unmapped(&view, address, u64::from(capped)),
                 }
+                #[cfg(feature = "diagnostics")]
+                probe.mark(3);
                 match reads.pop() {
                     Some((s, _, _)) if s.is_direct() => slot.direct = Some(s),
                     read => slot.read = read,
@@ -2125,14 +2303,22 @@ impl HostHeap {
                     self.set_unmapped_null(index, &view);
                     return Some(slot);
                 }
+                #[cfg(feature = "diagnostics")]
+                probe.mark(1);
                 if let Some(shader_view @ View::Shader(tex_res, _)) = placed_texture(&view)
                     && let Some(host_tex) =
                         crate::resource::host_resource(tex_res as crate::object::This)
                 {
+                    #[cfg(feature = "diagnostics")]
+                    probe.mark(4);
                     if crate::texture::title_written(host_tex) {
                         crate::texture::upload_first(tex_res as crate::object::This, host_tex);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    probe.mark(2);
                     self.ensure_placed_slot(index, key, &shader_view, host_tex.as_raw());
+                    #[cfg(feature = "diagnostics")]
+                    probe.mark(3);
                     slot.placed = Some(tex_res);
                     slot.retained = Some(host_tex.clone());
                 } else {
@@ -2150,8 +2336,14 @@ impl HostHeap {
                 if !valid_title_address(address, len) {
                     return unmapped(&view, address, len);
                 }
+                #[cfg(feature = "diagnostics")]
+                probe.mark(1);
                 slot.retained = self.ensure_buffer_slot(index, key, &view);
+                #[cfg(feature = "diagnostics")]
+                probe.mark(3);
                 if let Some(shadow) = crate::shadow::find(address, len) {
+                    #[cfg(feature = "diagnostics")]
+                    probe.mark(4);
                     let clamped = len.min(shadow.left(address)) as usize;
                     if shadow.is_direct() {
                         slot.direct = Some(shadow);
@@ -2759,6 +2951,7 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                         at,
                     )
                 };
+                crate::trace::note_arg("create_srv", unsafe { texture.GetDesc().Format.0 } as u32);
                 Some(Some(texture.clone()))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
@@ -2794,6 +2987,7 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                     at,
                 )
             };
+            crate::trace::note_arg("create_uav", unsafe { texture.GetDesc().Format.0 } as u32);
             Some(Some(texture.clone()))
         }
         View::Sampler(words) => {

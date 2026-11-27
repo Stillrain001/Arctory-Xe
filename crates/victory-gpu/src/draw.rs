@@ -89,6 +89,10 @@ pub(crate) struct State {
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
     depth: usize,
+    /// Whether one of the bound targets is 3840×2160 (diagnostics only).
+    four_k: bool,
+    /// The 3840×2160 target's handle, when one is bound (diagnostics only).
+    four_k_res: usize,
     /// None leaves the host list's default bounds (0..1) in place.
     depth_bounds: Option<(f32, f32)>,
     /// The title's primitive topology (the host's may differ).
@@ -559,6 +563,7 @@ impl State {
             return;
         };
         self.targets.clear();
+        self.four_k = false;
         let mut rtvs = Vec::new();
         for record in &targets {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
@@ -567,7 +572,29 @@ impl State {
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
+            #[cfg(feature = "diagnostics")]
+            {
+                let d = unsafe { texture.GetDesc() };
+                if d.Width == 3840 && d.Height == 2160 {
+                    self.four_k = true;
+                    self.four_k_res = record.resource as usize;
+                    tracing::info!(
+                        target: "victory_gpu::rtv4k",
+                        frame = crate::queue::presented() + 1,
+                        w = d.Width as u32,
+                        h = d.Height,
+                        fmt = d.Format.0,
+                        resource = format_args!("{:#x}", record.resource as usize),
+                        "4K bound as render target"
+                    );
+                }
+            }
             rtvs.push(host.rtv(texture, record.desc().as_ref()));
+            // RUN56-8：只记一次「设为渲染目标」（不改变绑定）。
+            #[cfg(windows)]
+            crate::planes::note_write(crate::planes::resource_ptr(texture), 0, "rt");
+            // RUN56-9：RT 绑定计数（观测）。
+            crate::stopwatch::note_rt();
         }
         self.depth = 0;
         let dsv = depth.and_then(|record| {
@@ -586,6 +613,7 @@ impl State {
                 dsv.as_ref().map(std::ptr::from_ref),
             )
         };
+        crate::trace::note_arg("om_set_render_targets", rtvs.len() as u32);
         self.fixed.views = Some((targets, depth));
     }
 
@@ -1090,6 +1118,7 @@ impl State {
         list.count_write();
         list.count_work();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        crate::stopwatch::tick(1, 1);
         // Depth textures it wrote as images get what it wrote; then the
         // title's state goes back on the list.
         let lit = self.ambient(list, p);
@@ -1223,10 +1252,22 @@ impl State {
                     list.note_op(|| self.op_text(format!("mesh {x}"), false, false));
         #[cfg(feature = "diagnostics")]
         crate::capture::pass(list, self.targets.first().copied().unwrap_or(0), || self.op_text(format!("mesh {x}"), false, true));
+                    #[cfg(feature = "diagnostics")]
+                    if self.four_k && crate::queue::presented() % 32 == 0 {
+                        tracing::info!(
+                            target: "victory_gpu::rtv4k",
+                            frame = crate::queue::presented() + 1,
+                            op = %self.op_text(format!("mesh {x}"), false, true),
+                            ps = %self.pixel_stage(),
+                            res = format_args!("{:#x}", self.four_k_res),
+                            "4K draw submitted"
+                        );
+                    }
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
                     list.count_work();
                     DRAWN.fetch_add(1, Ordering::Relaxed);
+        crate::stopwatch::tick(0, 1);
                     true
                 }
                 Err(_) => false,
@@ -1545,6 +1586,17 @@ impl State {
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false, false));
         #[cfg(feature = "diagnostics")]
         crate::capture::pass(list, self.targets.first().copied().unwrap_or(0), || self.op_text(format!("draw {count}x{instances}"), false, true));
+            #[cfg(feature = "diagnostics")]
+            if self.four_k && crate::queue::presented() % 32 == 0 {
+                tracing::info!(
+                    target: "victory_gpu::rtv4k",
+                    frame = crate::queue::presented() + 1,
+                    op = %self.op_text(format!("draw {count}x{instances}"), false, true),
+                    ps = %self.pixel_stage(),
+                    res = format_args!("{:#x}", self.four_k_res),
+                    "4K draw submitted"
+                );
+            }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -1552,6 +1604,7 @@ impl State {
             };
             list.count_work();
             DRAWN.fetch_add(1, Ordering::Relaxed);
+        crate::stopwatch::tick(0, 1);
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -1564,6 +1617,16 @@ impl State {
     /// The pipeline takes rectangle lists as they are.
     fn draws_rectangles(&self) -> bool {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rectangles)
+    }
+
+    /// The pixel shader of the bound pipeline, as `name#hash` (diagnostics):
+    /// which program a draw into a 4K target runs, for `victory_gpu::rtv4k`.
+    #[cfg(feature = "diagnostics")]
+    fn pixel_stage(&self) -> String {
+        crate::pipeline::host_pipeline(self.pipeline as This)
+            .and_then(|p| p.stages.iter().find(|s| s.shader.stage == "pixel"))
+            .map(|s| format!("{}#{}", s.shader.name(), s.shader.hash))
+            .unwrap_or_default()
     }
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
@@ -1642,6 +1705,17 @@ impl State {
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false, false));
         #[cfg(feature = "diagnostics")]
         crate::capture::pass(list, self.targets.first().copied().unwrap_or(0), || self.op_text(format!("indexed {indices}x{instances}"), false, true));
+            #[cfg(feature = "diagnostics")]
+            if self.four_k && crate::queue::presented() % 32 == 0 {
+                tracing::info!(
+                    target: "victory_gpu::rtv4k",
+                    frame = crate::queue::presented() + 1,
+                    op = %self.op_text(format!("indexed {indices}x{instances}"), false, true),
+                    ps = %self.pixel_stage(),
+                    res = format_args!("{:#x}", self.four_k_res),
+                    "4K draw submitted"
+                );
+            }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -1649,6 +1723,7 @@ impl State {
             };
             list.count_work();
             DRAWN.fetch_add(1, Ordering::Relaxed);
+        crate::stopwatch::tick(0, 1);
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -1956,6 +2031,7 @@ impl State {
             list.count_write();
             list.count_work();
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        crate::stopwatch::tick(1, 1);
             let lit = self.ambient(list, p);
             if crate::twin::resolve(list) | lit {
                 self.continue_in(list);
@@ -1963,6 +2039,7 @@ impl State {
         } else {
             list.count_work();
             DRAWN.fetch_add(1, Ordering::Relaxed);
+        crate::stopwatch::tick(0, 1);
         }
         true
     }

@@ -36,6 +36,26 @@ fn in_list(n: u64) -> bool {
     .contains(&n)
 }
 
+/// `VICTORY_CAPTURE_SECONDS`（逗号分隔的秒）：进程启动后这些整秒各抓一帧。
+fn seconds_due() -> bool {
+    static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let list = LIST.get_or_init(|| {
+        std::env::var("VICTORY_CAPTURE_SECONDS")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|s| s.trim().parse().ok())
+            .collect()
+    });
+    if list.is_empty() {
+        return false;
+    }
+    let at = START.get_or_init(std::time::Instant::now).elapsed().as_secs();
+    list.contains(&at)
+        && DONE.swap(at, std::sync::atomic::Ordering::Relaxed) != at
+}
+
 /// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
     folder().is_some_and(|f| {
@@ -45,7 +65,7 @@ pub(crate) fn wanted(n: u64) -> bool {
             crate::resource::census_log();
             ASKED.store(n + 2, std::sync::atomic::Ordering::Relaxed);
         }
-        n.is_power_of_two() || listed(n) || std::fs::remove_file(f.join("want")).is_ok()
+        n.is_power_of_two() || listed(n) || seconds_due() || std::fs::remove_file(f.join("want")).is_ok()
     })
 }
 
@@ -190,13 +210,80 @@ pub(crate) fn save_read_back(
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
+    save_named(&format!("frame-{frame}"), buffer, footprint);
+}
+
+/// RUN56-7：按秒抓帧的触发（每次整秒一次）。
+pub(crate) fn take_second_capture() -> bool {
+    seconds_due()
+}
+
+struct PendingPlane {
+    label: &'static str,
+    buffer: ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+}
+
+static PLANES: std::sync::Mutex<Vec<PendingPlane>> = std::sync::Mutex::new(Vec::new());
+
+/// 把一层平面复制到 readback（在合成同一命令列表里入队）。
+pub(crate) fn dump_plane(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    label: &'static str,
+) {
+    match read_back(device, list, texture) {
+        Some((buffer, footprint)) => {
+            PLANES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(PendingPlane { label, buffer, footprint });
+        }
+        None => {
+            if let Some(f) = folder() {
+                let p = f.join(format!("{label}.missing"));
+                let _ = std::fs::write(p, b"copy failed");
+            }
+        }
+    }
+}
+
+/// 映射并写出已入队的两层平面；不支持的格式写同名 `.missing`。
+pub(crate) fn finish_planes() {
+    let mut pending = PLANES.lock().unwrap_or_else(|e| e.into_inner());
+    if pending.is_empty() {
+        return;
+    }
+    let Some(f) = folder().cloned() else {
+        pending.clear();
+        return;
+    };
+    let frame = crate::queue::presented();
+    for p in pending.drain(..) {
+        let name = format!("{}-{}", p.label, frame);
+        if !save_named(&name, &p.buffer, &p.footprint) {
+            let _ = std::fs::write(
+                f.join(format!("{name}.missing")),
+                format!("format={}\n", p.footprint.Footprint.Format.0),
+            );
+        }
+    }
+}
+
+/// 供平面回读复用的保存（返回是否成功写出 PNG）。
+fn save_named(
+    name: &str,
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) -> bool {
     let f = footprint.Footprint;
     let bgra = match f.Format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
         DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
         other => {
             tracing::warn!(format = other.0, "frame not saved: not 8-bit color");
-            return;
+            return false;
         }
     };
     let mut data = std::ptr::null_mut();
@@ -204,13 +291,14 @@ pub(crate) fn save_read_back(
     // mapping spans the footprint's rows.
     unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() {
-            return;
+            return false;
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        save_as(name, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
         buffer.Unmap(0, None);
     }
+    true
 }
 
 /// With `VICTORY_DUMP_TARGETS` set: title textures the frames listed in
@@ -388,10 +476,79 @@ pub(crate) fn present_override(frame: u64) -> Option<std::sync::Arc<crate::resou
     list.into_iter().nth(n).map(|(_, t)| t)
 }
 
+/// `VICTORY_SCENE_LAYER` (`0` off): `<width>x<height>:<format>[:<2>]`, the
+/// pass the title draws the scene into (`2560x1440:27` when set to
+/// anything else). While a frame has such a texture, it is what the frame
+/// shows: alone (`1`), or under the title's own image (`2`), composed.
+fn scene_spec() -> Option<(u32, u32, i32, u8)> {
+    static SPEC: std::sync::OnceLock<Option<(u32, u32, i32, u8)>> = std::sync::OnceLock::new();
+    *SPEC.get_or_init(|| {
+        let v = std::env::var("VICTORY_SCENE_LAYER").ok()?;
+        if v.trim().is_empty() || v.trim() == "0" {
+            return None;
+        }
+        let mut parts = v.split(':');
+        let head = parts.next()?;
+        let (w, h, format) = match head.split_once('x') {
+            Some((w, h)) => (
+                w.trim().parse().ok()?,
+                h.trim().parse().ok()?,
+                parts.next().and_then(|f| f.trim().parse().ok()).unwrap_or(27),
+            ),
+            None => (2560, 1440, 27),
+        };
+        let mode = parts.next().map_or(1, |m| m.trim().parse().unwrap_or(1));
+        let spec = (w, h, format, mode);
+        tracing::info!(?spec, "showing the frame's scene layer");
+        Some(spec)
+    })
+}
+
+/// The frame being built and the first texture it drew into that matches
+/// [`scene_spec`].
+static SCENE: std::sync::Mutex<(u64, Option<std::sync::Arc<crate::resource::HostTexture>>)> =
+    std::sync::Mutex::new((0, None));
+
+fn note_scene(resource: crate::object::This) {
+    let Some((w, h, format, _)) = scene_spec() else {
+        return;
+    };
+    let Some(copy) = crate::resource::host_copy(resource) else {
+        return;
+    };
+    // SAFETY: a live resource.
+    let d = unsafe { copy.texture.GetDesc() };
+    if (d.Width as u32, d.Height as u32, d.Format.0) != (w, h, format)
+        || d.SampleDesc.Count > 1
+        || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+    {
+        return;
+    }
+    let frame = crate::queue::presented() + 1;
+    let mut s = SCENE.lock().unwrap_or_else(|e| e.into_inner());
+    if s.0 != frame {
+        *s = (frame, Some(copy));
+    }
+}
+
+/// At the present of `frame`: the texture the frame drew the scene into, and
+/// whether to show it alone (`1`) or under the title's own image (`2`).
+pub(crate) fn scene_layer(
+    frame: u64,
+) -> Option<(std::sync::Arc<crate::resource::HostTexture>, u8)> {
+    let (_, _, _, mode) = scene_spec()?;
+    let mut s = SCENE.lock().unwrap_or_else(|e| e.into_inner());
+    if s.0 != frame {
+        return None;
+    }
+    s.1.take().map(|t| (t, mode))
+}
+
 /// Notes a title texture the frame being built renders to or writes.
 pub(crate) fn note_target(resource: crate::object::This) {
     if !resource.is_null() {
         note_present(resource);
+        note_scene(resource);
     }
     if resource.is_null() || !dump_on() || !listed(crate::queue::presented() + 1) {
         return;

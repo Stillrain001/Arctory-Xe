@@ -1190,6 +1190,7 @@ fn direct(address: u64, end: u64) -> Option<Arc<Shadow>> {
             }
         }
         refused.insert(address, (end, frame));
+    memo_bump();
         return None;
     };
     let count = map.len() + 1;
@@ -1205,6 +1206,7 @@ fn direct(address: u64, end: u64) -> Option<Arc<Shadow>> {
     // A longer stretch from the same start replaces a shorter one, which
     // lists may still name.
     if let Some(before) = map.insert(window.start, window.clone()) {
+    memo_bump();
         crate::host::retire(before);
     }
     Some(window)
@@ -1329,6 +1331,7 @@ pub(crate) fn filled(start: u64, end: u64) {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&(tile as u32));
+    memo_bump();
             let look = s
                 .looks
                 .lock()
@@ -1361,6 +1364,7 @@ pub(crate) fn remapped(start: u64, end: u64) {
         .collect();
     for key in over {
         let Some(s) = map.remove(&key) else { continue };
+    memo_bump();
         let mut gone = GONE.lock().unwrap_or_else(|e| e.into_inner());
         gone.insert(s.buffer.as_raw() as usize);
         if let Some(d) = &s.direct {
@@ -1727,6 +1731,7 @@ pub(crate) fn sweep(frame: u64) {
             let mut looks = s.looks.lock().unwrap_or_else(|e| e.into_inner());
             for (at, _) in &old {
                 looks.remove(at);
+    memo_bump();
             }
         }
         {
@@ -1913,6 +1918,7 @@ pub(crate) fn declare(list: &HostList, address: u64, len: u64) {
         let mut kept = sparse.kept.lock().unwrap_or_else(|e| e.into_inner());
         for tile in (address - root.start) / page..(end - root.start).div_ceil(page) {
             kept.insert(tile as u32);
+    memo_bump();
         }
     }
     root.refresh(list, address, end - address);
@@ -1972,6 +1978,7 @@ impl Shadow {
         let mut tile = new_tile()?;
         tile.used = frame;
         tiles.insert(at, tile);
+    memo_bump();
         map_tiles(&self.buffer, &[(at, tile)]);
         for alias in s.aliases.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             let shift = ((alias.start - self.start) / PAGE as u64) as u32;
@@ -2107,6 +2114,7 @@ impl Shadow {
             // SAFETY: filled above, within its capacity.
             unsafe { buf.set_len(PAGE) };
             before.insert(tile, buf);
+    memo_bump();
         }
     }
 
@@ -2338,6 +2346,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
             shadow: None,
         },
     );
+    memo_bump();
     // A buffer made again at the same place and address: its old copy may
     // still be named by lists and descriptors, as one the title released.
     if let Some(shadow) = before.and_then(|e| e.shadow) {
@@ -2348,6 +2357,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
     let gone = buffers().remove(&(start, resource));
+    memo_bump();
     if let Some(shadow) = gone.and_then(|e| e.shadow) {
         crate::host::retire(shadow);
     }
@@ -2366,12 +2376,90 @@ pub(crate) fn in_buffer(address: u64, len: u64) -> bool {
         .any(|(_, e)| e.end >= end)
 }
 
+// RUN30: a frame-local memo over [`find`], so a second ask for the same
+// (address, len) in the same frame does not walk five global mutexes again.
+// The tables' every change bumps [`MEMO_EPOCH`], which empties the memo.
+static MEMO_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MEMO_HIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MEMO_REAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MEMO_CLEAR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const MEMO_CAP: usize = 16_384;
+
+struct Memo {
+    frame: u64,
+    epoch: u64,
+    map: std::collections::HashMap<(u64, u64), Option<Arc<Shadow>>>,
+}
+
+thread_local! {
+    static FOUND: std::cell::RefCell<Memo> = std::cell::RefCell::new(Memo {
+        frame: u64::MAX,
+        epoch: u64::MAX,
+        map: std::collections::HashMap::new(),
+    });
+}
+
+fn memo_bump() {
+    MEMO_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
+fn memo_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FIND_MEMO").map(|v| v != "0").unwrap_or(true))
+}
+
+/// The memo's hits and misses since the last call, for the frame line.
+pub(crate) fn memo_text() -> String {
+    let hit = MEMO_HIT.swap(0, Ordering::Relaxed);
+    let real = MEMO_REAL.swap(0, Ordering::Relaxed);
+    let cancels = MEMO_CLEAR.swap(0, Ordering::Relaxed);
+    let pct = if hit + real == 0 {
+        0.0
+    } else {
+        hit as f64 * 100.0 / (hit + real) as f64
+    };
+    format!("find memo {pct:.2}% hit real {real} cancels {cancels}")
+}
+
 /// The copy of a title buffer holding `[address, address + len)`: of one
 /// whose copy is made already if there is one (a buffer inside another,
 /// say in the world's 174 MB heap, then shares its copy instead of paying
 /// for its bytes twice, and the GPU's writes land in one copy), else of
 /// the innermost, made now.
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if !memo_on() {
+        return find_uncached(address, len);
+    }
+    let key = (address, len.max(1));
+    let frame = crate::queue::presented();
+    let epoch = MEMO_EPOCH.load(Ordering::Relaxed);
+    let hit = FOUND.with(|f| {
+        let mut m = f.borrow_mut();
+        if m.frame != frame || m.epoch != epoch {
+            m.map.clear();
+            m.frame = frame;
+            m.epoch = epoch;
+        }
+        m.map.get(&key).cloned()
+    });
+    if let Some(v) = hit {
+        MEMO_HIT.fetch_add(1, Ordering::Relaxed);
+        return v;
+    }
+    MEMO_REAL.fetch_add(1, Ordering::Relaxed);
+    let v = find_uncached(address, len);
+    FOUND.with(|f| {
+        let mut m = f.borrow_mut();
+        if m.map.len() >= MEMO_CAP {
+            m.map.clear();
+            MEMO_CLEAR.fetch_add(1, Ordering::Relaxed);
+        }
+        m.map.insert(key, v.clone());
+    });
+    v
+}
+
+fn find_uncached(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     if let Some(window) = direct(address, end) {
         return Some(window);
@@ -2441,6 +2529,7 @@ fn find_copy(address: u64, len: u64) -> Option<Arc<Shadow>> {
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         entry.shadow = Some(Arc::new(Shadow::new(buffer, data, gpu, key.0, len, card)));
+    memo_bump();
     }
     entry.shadow.clone()
 }
@@ -2530,6 +2619,7 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
     );
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, start, len, card));
     map.insert((start, len), shadow.clone());
+    memo_bump();
     Some(shadow)
 }
 

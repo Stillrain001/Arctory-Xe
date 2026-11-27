@@ -223,6 +223,26 @@ const _: () = assert!(size_of::<Mode>() == 32);
 /// for a 120 Hz one to allow 120 Hz frame intervals).
 /// shortcut: fixed mode, not the host display's; report the host's rates if
 /// a title paces by them.
+/// `VICTORY_DISPLAY` (`<width>x<height>` or `<width>x<height>@<hz>`): the
+/// mode the console lists. Default: one 4K mode at 60 Hz (`3840x2160`).
+fn display_mode() -> (u32, u32, [u32; 2]) {
+    static MODE: std::sync::OnceLock<(u32, u32, [u32; 2])> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let parsed = (|| {
+            let v = std::env::var("VICTORY_DISPLAY").ok()?;
+            let (size, hz) = match v.split_once('@') {
+                Some((s, h)) => (s.trim().to_owned(), h.trim().parse().ok()?),
+                None => (v.trim().to_owned(), 60),
+            };
+            let (w, h) = size.split_once('x')?;
+            Some((w.trim().parse().ok()?, h.trim().parse().ok()?, [hz, 1]))
+        })();
+        let mode = parsed.unwrap_or((3840, 2160, [60, 1]));
+        tracing::info!(width = mode.0, height = mode.1, refresh = ?mode.2, "display mode listed");
+        mode
+    })
+}
+
 extern "system" fn modes(
     _: This,
     _format: u32,
@@ -242,10 +262,11 @@ extern "system" fn modes(
         return MORE_DATA;
     }
     *count = 1;
+    let (width, height, refresh) = display_mode();
     let mode = Mode {
-        width: 3840,
-        height: 2160,
-        refresh: [60, 1],
+        width,
+        height,
+        refresh,
         format: 0,
         scanlines: 1, // progressive
         scaling: 0,

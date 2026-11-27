@@ -309,7 +309,7 @@ mod tests {
     use super::{dead, forward};
     use crate::ir::{Program, Reg};
     use crate::native::{ComputeIo, StageIo};
-    use crate::{Container, HwStage, NativeProgram, ShaderError, io, ir, resource, structure};
+    use crate::{Container, HwStage, NativeProgram, ShaderError, io, ir, resource, structure_wide};
 
     fn build(words: &[u32], wave64: bool) -> Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -337,7 +337,7 @@ mod tests {
         }
         let res = resource::track(&p, &native.layout, native.stage)?;
         let io = io::raise(&p, &native)?;
-        let st = structure::structure(&p)?;
+        let st = structure_wide::structure(&p)?;
         let container = crate::dxbc::build(&[]);
         let c = Container::parse(&container).unwrap();
         crate::emit::emit(&c, &native, &p, &st, &io, &res, crate::emit::Target::ANY).map(|_| ())
@@ -386,7 +386,7 @@ mod tests {
         // The mask operation reads the spilled dwords themselves.
         assert_eq!(insts[10].read(Reg::S(4)), Some(lo));
         assert_eq!(insts[10].read(Reg::S(5)), Some(hi));
-        let st = structure::structure(&p).unwrap();
+        let st = structure_wide::structure(&p).unwrap();
         assert_eq!(st.highs.get(&hi), Some(&lo));
         assert!(
             st.masks

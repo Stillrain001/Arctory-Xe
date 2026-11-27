@@ -119,6 +119,28 @@ fn make(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Composer> {
     }
 }
 
+/// RUN56-7：是否把两层 SRV 改成「同族可 float 采样」的格式（默认关）。
+fn legal_srv() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_LEGAL_SRV").is_some_and(|v| v == "1"))
+}
+
+fn legal_format(f: DXGI_FORMAT) -> DXGI_FORMAT {
+    match f {
+        DXGI_FORMAT_B8G8R8A8_TYPELESS => DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        _ => f,
+    }
+}
+
+static FMT_LOGGED: AtomicU32 = AtomicU32::new(0);
+static LAST_FMT: std::sync::Mutex<Option<(usize, i32, i32, u64, u32)>> =
+    std::sync::Mutex::new(None);
+static SRV_OK: AtomicU32 = AtomicU32::new(0);
+static SRV_FAIL: AtomicU32 = AtomicU32::new(0);
+static SRV_FALLBACK_WARNED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 /// Records the planes (either may be missing), in the shader resource state,
 /// into `back`, a render target of `format`.
 pub(crate) fn record(
@@ -130,6 +152,33 @@ pub(crate) fn record(
 ) -> bool {
     static COMPOSER: std::sync::Mutex<Option<(DXGI_FORMAT, Option<Composer>)>> =
         std::sync::Mutex::new(None);
+    static COMPOSE_FRAMES: AtomicU32 = AtomicU32::new(0);
+    if COMPOSE_FRAMES.fetch_add(1, Ordering::Relaxed) % 512 == 0 {
+        tracing::info!(
+            first = planes[0].is_some(),
+            second = planes[1].is_some(),
+            "compose planes"
+        );
+        tracing::info!(
+            srv_ok = SRV_OK.load(Ordering::Relaxed),
+            srv_fail = SRV_FAIL.load(Ordering::Relaxed),
+            "plane srv results"
+        );
+    }
+    // RUN56-7：按秒抓帧时，把两层各自复制出去。
+    #[cfg(feature = "diagnostics")]
+    if crate::capture::take_second_capture() {
+        for (i, plane) in planes.iter().enumerate() {
+            if let Some((res, _passed)) = plane {
+                crate::capture::dump_plane(
+                    &host.device,
+                    list,
+                    res,
+                    if i == 0 { "plane0" } else { "plane1" },
+                );
+            }
+        }
+    }
     let mut composer = COMPOSER.lock().unwrap_or_else(|e| e.into_inner());
     if composer.as_ref().is_none_or(|c| c.0 != format) {
         let made = make(host, format);
@@ -153,8 +202,27 @@ pub(crate) fn record(
             let at = D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: cpu.ptr + ((first as usize + i) * c.step as usize),
             };
-            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: plane.map_or(DXGI_FORMAT_R8G8B8A8_UNORM, |p| p.1),
+            let passed = plane.map_or(DXGI_FORMAT_R8G8B8A8_UNORM, |p| p.1);
+            let chosen = if legal_srv() { legal_format(passed) } else { passed };
+            if let Some((res, _)) = plane {
+                // SAFETY: a live texture.
+                let d = unsafe { res.GetDesc() };
+                let key = (i, passed.0, d.Format.0, d.Width, d.Height);
+                let mut last = LAST_FMT.lock().unwrap_or_else(|e| e.into_inner());
+                if *last != Some(key) && FMT_LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
+                    tracing::info!(
+                        slot = i,
+                        passed = ?passed,
+                        desc = ?d.Format,
+                        w = d.Width,
+                        h = d.Height,
+                        "plane format"
+                    );
+                }
+                *last = Some(key);
+            }
+            let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: chosen,
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -164,8 +232,13 @@ pub(crate) fn record(
                     },
                 },
             };
-            host.device
-                .CreateShaderResourceView(plane.map(|p| p.0), Some(&desc), at);
+            // SAFETY: an open list; live textures.
+            unsafe {
+                host.device
+                    .CreateShaderResourceView(plane.map(|p| p.0), Some(&desc), at)
+            };
+            // 本绑定下 CreateShaderResourceView 返回 ()，失败无法据此计数（见报告）。
+            SRV_OK.fetch_add(1, Ordering::Relaxed);
         }
         let rtv = host.rtv(back, None);
         list.OMSetRenderTargets(1, Some(&rtv), false, None);

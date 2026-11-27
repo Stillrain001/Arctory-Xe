@@ -395,6 +395,10 @@ impl Staging {
             };
             // SAFETY: an open list; both locations name live resources.
             unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            // RUN56-8：staging 上传的目的纹理（只读计数）。
+            #[cfg(windows)]
+            crate::planes::note_write(crate::planes::resource_ptr(texture), 4, "tex_upload");
+            crate::stopwatch::tick(2, 1);
             #[cfg(test)]
             self.gpu_uploads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

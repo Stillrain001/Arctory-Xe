@@ -1905,10 +1905,12 @@ impl HostList {
         let range = D3D12_RANGE { Begin: 0, End: (count + 1) * 8 };
         // SAFETY: a read-back buffer the finished list resolved into.
         let stamps: Vec<u64> = unsafe {
+            crate::trace::note("map");
             if back.Map(0, Some(&range), Some(&mut data)).is_err() {
                 return Vec::new();
             }
             let s = std::slice::from_raw_parts(data.cast::<u64>(), count + 1).to_vec();
+            crate::trace::note("unmap");
             back.Unmap(0, None);
             s
         };
@@ -1938,10 +1940,12 @@ impl HostList {
         let range = D3D12_RANGE { Begin: 0, End: (count + 1) * 8 };
         // SAFETY: a read-back buffer the finished list resolved into.
         let stamps: Vec<u64> = unsafe {
+            crate::trace::note("map");
             if back.Map(0, Some(&range), Some(&mut data)).is_err() {
                 return;
             }
             let s = std::slice::from_raw_parts(data.cast::<u64>(), count + 1).to_vec();
+            crate::trace::note("unmap");
             back.Unmap(0, None);
             s
         };
@@ -2355,6 +2359,11 @@ impl HostList {
         deferred.marks.push(work);
     }
 
+    /// RUN56-9：该列表记录的 draw/dispatch 合计（只读）。
+    pub(crate) fn work(&self) -> usize {
+        *self.work.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The list's memory waits and writes in order, with how many draws and
     /// dispatches precede each (for the log).
     pub(crate) fn script(&self) -> String {
@@ -2609,17 +2618,28 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
-        let (buffer, data) = self
+        let made = self
             .budget
             .get_or_init(|| {
                 let (b, d) = host()?.shared_buffer(256)?;
                 Some((b, d as usize))
             })
             .as_ref()?;
+        // RUN56-11：全进程一次的首建记录。
+        static BUDGET_MADE: std::sync::Once = std::sync::Once::new();
+        BUDGET_MADE.call_once(|| {
+            tracing::info!(
+                frame = crate::queue::presented(),
+                size = 256,
+                ok = true,
+                "indirect budget created"
+            );
+        });
+        let (buffer, data) = (&made.0, made.1);
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
-            let at = *data;
+            let at = data;
             // SAFETY: the list's own mapped word, written before it runs.
             deferred
                 .copies
@@ -2717,9 +2737,12 @@ impl HostList {
         staging: std::sync::Arc<crate::texture::Staging>,
         texture: std::sync::Arc<crate::resource::HostTexture>,
     ) {
+        let plane_ptr = crate::planes::resource_ptr(&texture.texture);
         self.deferred()
             .copies
             .push(Step::Texture(staging, texture));
+        // RUN56-8：如果该纹理就是某个平面，记录它走了 staging 上传。
+        crate::planes::note_defer(plane_ptr);
     }
 
     /// Runs the list's submission-time steps; refreshes go into `batch`
@@ -3654,6 +3677,10 @@ impl Meter {
             // frame line, so a heavy frame (6 s) still reports its plan.
             let (plan_text, plan_parts) = crate::descriptor::host::plan_report(frames);
             tracing::info!("bindless plan per frame{plan_text}");
+            let slot_text = crate::descriptor::host::slot_report(frames);
+            tracing::info!("bindless slots per frame{slot_text}");
+            let memo_text = crate::shadow::memo_text();
+            tracing::info!("find memo per frame{memo_text}");
             #[cfg(feature = "diagnostics")]
             tracing::info!("sparse writes since: {}", crate::shadow::sparse_writes_text());
             #[cfg(feature = "diagnostics")]
@@ -3666,7 +3693,7 @@ impl Meter {
                  {plans_ms:.1} ms; {gpu:.1} on the GPU; {back_ms:.1} copying back {back_mb:.1} MB; \
                  bindless records {records_ms:.1} ms), {draws:.0} draws/frame, \
                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
-                 {indirect:.0} indirect; plan parts {plan_parts}",
+                 {indirect:.0} indirect; plan parts {plan_parts}{slot_text}; {memo_text}",
                 crate::descriptor::host::BACKLOG[0].load(Ordering::Relaxed),
                 crate::descriptor::host::BACKLOG[1].load(Ordering::Relaxed),
                 making = crate::pipeline::making()
@@ -3746,6 +3773,30 @@ impl Host {
             return None;
         };
         let (width, height) = (desc.Width as u32, desc.Height);
+        #[cfg(feature = "diagnostics")]
+        if width == 3840 && height == 2160 && frame % 32 == 1 {
+            let addr: usize = unsafe { std::mem::transmute_copy(&texture) };
+            tracing::info!(
+                target: "victory_gpu::rtv4k",
+                frame,
+                pres = crate::queue::presented(),
+                src_host = format_args!("{:#x}", addr),
+                fmt = desc.Format.0,
+                "present reads 4K"
+            );
+        }
+        tracing::info!(
+            target: "victory_gpu::present",
+            frame,
+            src_w = width,
+            src_h = height,
+            src_fmt = desc.Format.0,
+            src_flags = desc.Flags.0,
+            src_mips = desc.MipLevels,
+            src_layers = desc.DepthOrArraySize,
+            src_state = state,
+            "copy enter"
+        );
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
@@ -3758,15 +3809,36 @@ impl Host {
         }
         let p = presenter.as_mut()?;
         if (p.width, p.height, p.format) != (width, height, format) {
+            tracing::info!(
+                target: "victory_gpu::present",
+                frame,
+                old_w = p.width,
+                old_h = p.height,
+                old_fmt = p.format.0,
+                width,
+                height,
+                "copy resizing"
+            );
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
                     .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
             };
             match resized {
-                Ok(()) => (p.width, p.height, p.format) = (width, height, format),
+                Ok(()) => {
+                    (p.width, p.height, p.format) = (width, height, format);
+                    tracing::info!(target: "victory_gpu::present", frame, width, height, "copy resized");
+                }
                 Err(e) => {
-                    tracing::warn!(error = %e, width, height, "swap chain not resized");
+                    tracing::warn!(
+                        target: "victory_gpu::present",
+                        frame,
+                        hr = e.code().0,
+                        error = %e,
+                        width,
+                        height,
+                        "copy not resized"
+                    );
                     return None;
                 }
             }
@@ -3776,8 +3848,20 @@ impl Host {
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+                tracing::warn!(target: "victory_gpu::present", frame, index, "copy no back buffer");
                 return None;
             };
+            let back_desc = back.GetDesc();
+            tracing::info!(
+                target: "victory_gpu::present",
+                frame,
+                index,
+                back_w = back_desc.Width as u32,
+                back_h = back_desc.Height,
+                back_fmt = back_desc.Format.0,
+                in_state = state.0,
+                "copy back"
+            );
             p.copy.reset();
             let list = &p.copy.list;
             list.ResourceBarrier(&[
@@ -3810,10 +3894,32 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let presented = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            if presented.0 == 0 {
+                tracing::info!(target: "victory_gpu::present", frame, "copy Present ok");
+            } else {
+                tracing::warn!(
+                    target: "victory_gpu::present",
+                    frame,
+                    hr = presented.0,
+                    "copy Present failed"
+                );
+            }
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
-            return Some(probe.is_some_and(|b| crate::capture::black(&b)));
+            {
+                let is_black = probe.as_ref().map(|b| crate::capture::black(b));
+                let level = crate::capture::recent_levels().last().copied().unwrap_or(255);
+                tracing::info!(
+                    target: "victory_gpu::present",
+                    frame,
+                    probed = probe.is_some(),
+                    is_black = is_black.unwrap_or(false),
+                    level,
+                    "copy probe"
+                );
+                return Some(is_black.unwrap_or(false));
+            }
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
@@ -3830,6 +3936,18 @@ impl Host {
         self.wait_in_flight();
         // SAFETY: live resources.
         let (a, b) = unsafe { (scene.map(|s| s.0.GetDesc()), over.0.GetDesc()) };
+        tracing::info!(
+            target: "victory_gpu::present",
+            frame,
+            scene_given = scene.is_some(),
+            scene_w = a.as_ref().map_or(0, |d| d.Width as u32),
+            scene_h = a.as_ref().map_or(0, |d| d.Height),
+            scene_fmt = a.as_ref().map_or(0, |d| d.Format.0),
+            over_w = b.Width as u32,
+            over_h = b.Height,
+            over_fmt = b.Format.0,
+            "compose enter"
+        );
         // The scene's size; with a smaller one (or none) the screen's.
         let (width, height) = match a {
             Some(a) if a.Height >= 1080 => (a.Width as u32, a.Height),
@@ -3842,13 +3960,38 @@ impl Host {
         }
         let p = presenter.as_mut()?;
         if (p.width, p.height, p.format) != (width, height, format) {
+            tracing::info!(
+                target: "victory_gpu::present",
+                frame,
+                old_w = p.width,
+                old_h = p.height,
+                width,
+                height,
+                "compose resizing"
+            );
             // SAFETY: no back buffer is held; every submission was waited for.
-            unsafe {
+            let resized = unsafe {
                 p.swap_chain
                     .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+            };
+            match resized {
+                Ok(()) => {
+                    (p.width, p.height, p.format) = (width, height, format);
+                    tracing::info!(target: "victory_gpu::present", frame, width, height, "compose resized");
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        target: "victory_gpu::present",
+                        frame,
+                        hr = e.code().0,
+                        error = %e,
+                        width,
+                        height,
+                        "compose not resized"
+                    );
+                    return None;
+                }
             }
-            .ok()?;
-            (p.width, p.height, p.format) = (width, height, format);
         }
         let view = |d: &D3D12_RESOURCE_DESC| swap_format(d.Format);
         let planes = [
@@ -3893,7 +4036,25 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let presented = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            if presented.0 == 0 {
+                tracing::info!(
+                    target: "victory_gpu::present",
+                    frame,
+                    back_w = width,
+                    back_h = height,
+                    "compose Present ok"
+                );
+            } else {
+                tracing::warn!(
+                    target: "victory_gpu::present",
+                    frame,
+                    hr = presented.0,
+                    back_w = width,
+                    back_h = height,
+                    "compose Present failed"
+                );
+            }
             p.meter.frame(p.hwnd);
         }
         Some(())
@@ -3953,7 +4114,7 @@ impl Host {
 
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
-fn title_window() -> Option<HWND> {
+pub(crate) fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
@@ -4054,6 +4215,18 @@ impl Host {
             }
             Err(e) => {
                 wait_if_removed(&self.device, &e);
+                // RUN56-11：失败时记录 hr 与移除原因（只读）。
+                static BUDGET_FAIL: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !BUDGET_FAIL.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    let reason = unsafe { self.device.GetDeviceRemovedReason() };
+                    tracing::error!(
+                        frame = crate::queue::presented(),
+                        hr = %format!("{:#x}", e.code().0),
+                        reason = ?reason.err().map(|x| format!("{:#x}", x.code().0)),
+                        "indirect budget FAILED"
+                    );
+                }
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
             }
@@ -4093,6 +4266,7 @@ impl Host {
                 &mut buffer,
             )
         };
+        crate::trace::note_arg("create_committed", size as u32);
         match made {
             Ok(()) => {
                 if let Some(b) = &buffer {
@@ -4488,15 +4662,45 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
 
 /// The device is gone: why is logged, and the caller waits, so the thread
 /// that runs the submission can report it before the title fails.
-fn wait_if_removed(device: &ID3D12Device, error: &windows::core::Error) {
-    if error.code().0 as u32 != 0x887A_0005 {
+fn wait_if_removed(device: &ID3D12Device, error: &windows::core::Error) {    if error.code().0 as u32 != 0x887A_0005 {
         return;
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         // SAFETY: a plain query.
         let reason = unsafe { device.GetDeviceRemovedReason() };
-        tracing::error!(?reason, layer = ?host().and_then(|h| h.log_messages()), "host GPU device gone");
+        // RUN56-10：在判成「设备掉」之前记录首个失败与调用环（只读）。
+        crate::trace::failed(
+            "device-gone-check",
+            reason.as_ref().err().map(|e| e.code().0).unwrap_or(0),
+            crate::queue::presented() as u32,
+        );
+        tracing::error!(
+            ?reason,
+            layer = ?host().and_then(|h| h.log_messages()),
+            frames = crate::queue::presented(),
+            drawn = crate::draw::drawn(),
+            "host GPU device gone"
+        );
     });
     std::thread::sleep(std::time::Duration::from_secs(20));
+}
+
+/// RUN56-11：只读轮询设备移除原因；首次非零打一条并 dump 调用环。
+pub(crate) fn poll_device_removed(at: &str, lists: u32) {
+    static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(h) = host() else { return };
+    let reason = unsafe { h.device.GetDeviceRemovedReason() };
+    if let Err(e) = reason
+        && !SEEN.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        tracing::error!(
+            frame = crate::queue::presented(),
+            at,
+            lists,
+            reason = %format!("{:#x}", e.code().0),
+            "device removed first seen"
+        );
+        crate::trace::dump("first removal seen");
+    }
 }
