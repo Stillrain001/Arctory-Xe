@@ -2450,6 +2450,10 @@ fn prelude_pool() -> bool {
 pub(crate) static PRELUDES_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// RUN87-1：存活的 HostList 数（场景切换诊断；创建 +1，Drop -1）。
 pub(crate) static LISTS_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// RUN87-20：页映射（remap）聚合计数。
+pub(crate) static REMAP_BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static REMAP_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static REMAP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether the new host list each of the title's lists gets when it is
 /// submitted is left open for the title's next reset ([`HostList::leave_open`];
@@ -16725,12 +16729,15 @@ impl Meter {
                  {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; \
                  raw view clamp (past end, shortened, sub-dword, unaligned) since start: SRV {raw_srv:?}, UAV {raw_uav:?}; \
                  binds dropped for lack of contiguous slots for fresh descriptor tables: {table_slot_drops_per_frame:.2}/frame \
-                 ({table_slot_drops} direct and indirect in this interval); RUN87-1: {lists_alive} host lists alive",
+                 ({table_slot_drops} direct and indirect in this interval); RUN87-1: {lists_alive} host lists alive; RUN87-20: remap {remap_batches} batches / {remap_pages} pages / {remap_ms:.1} ms",
                 picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                 picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                 picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
                 picked_away = crate::draw::HEAP_TEXTURES_AWAY.load(Ordering::Relaxed),
                 lists_alive = crate::host::LISTS_ALIVE.load(Ordering::Relaxed),
+                remap_batches = crate::host::REMAP_BATCHES.load(Ordering::Relaxed),
+                remap_pages = crate::host::REMAP_PAGES.load(Ordering::Relaxed),
+                remap_ms = crate::host::REMAP_US.load(Ordering::Relaxed) as f64 / 1e3,
                 du0 = crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
                 du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),

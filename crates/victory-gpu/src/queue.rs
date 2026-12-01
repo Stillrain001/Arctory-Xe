@@ -1849,6 +1849,12 @@ extern "system" fn copy_page_mappings(
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
     }
+    // RUN87-20：聚合（低开销，无逐页日志）——批次/页数/映射耗时，供帧行输出。
+    crate::host::REMAP_BATCHES.fetch_add(1, Ordering::Relaxed);
+    crate::host::REMAP_PAGES.fetch_add(u64::from(count), Ordering::Relaxed);
+    if let Some(started) = started {
+        crate::host::REMAP_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
     S_OK
 }
 
