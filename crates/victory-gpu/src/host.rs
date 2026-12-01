@@ -8330,8 +8330,9 @@ impl Host {
                         // RUN73：只要往卡侧副本写过（COPY_DEST），随后它就会
                         // 被当作 SRV 绑定，必须转状态——不再要求 `before` 存在
                         // （未声明 shader 写入的副本此前会漏掉转换，Debug Layer
-                        // 报 4976 次 "invalid for use as a root shader resource"）。
-                        if own.is_none() && !ranges.is_empty() {
+                        // 报数千次 "invalid for use as a root shader resource"），
+                        // 也不再限定 `own.is_none()`（私有快照路径同样会漏）。
+                        if !ranges.is_empty() {
                             let raw = shadow.buffer.as_raw();
                             if !transitioned.contains(&raw) {
                                 transitioned.push(raw);
