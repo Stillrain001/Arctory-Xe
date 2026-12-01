@@ -1207,6 +1207,80 @@ pub(crate) fn thread_id() -> u32 {
     unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }
 }
 
+/// RUN87-24：提交线程的 Win32 线程 ID（由提交路径记录）。
+pub(crate) static SUBMITTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// RUN87-24：采样结果（每 5 秒一行）：运行 µs / 等待 µs / 采样数。
+pub(crate) static WATCH_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static WATCH_WAIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WATCHER: OnceLock<()> = OnceLock::new();
+
+/// RUN87-24：启动一次监控线程——每 100 ms 读提交线程的 `GetThreadTimes`，
+/// 累计"运行"与"等待"时长（**只读，不改变任何行为**）。
+pub(crate) fn watch_submitter() {
+    if WATCHER.set(()).is_err() {
+        return;
+    }
+    std::thread::spawn(|| {
+        use windows_sys::Win32::System::Threading::{GetThreadTimes, OpenThread, THREAD_QUERY_INFORMATION};
+        let mut prev: Option<(u64, u64)> = None; // (kernel, user) in 100 ns
+        let mut run_us = 0u64;
+        let mut wait_us = 0u64;
+        let mut ticks = 0u32;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let id = SUBMITTER.load(Ordering::Relaxed);
+            if id == 0 {
+                continue;
+            }
+            // SAFETY: 只读查询；句柄随即关闭。
+            let handle = unsafe { OpenThread(THREAD_QUERY_INFORMATION, 0, id) };
+            if handle.is_null() {
+                continue;
+            }
+            #[repr(C)]
+            struct FT(u32, u32, u32, u32);
+            let mut created: FT = unsafe { std::mem::zeroed() };
+            let mut exit: FT = unsafe { std::mem::zeroed() };
+            let mut kernel: FT = unsafe { std::mem::zeroed() };
+            let mut user: FT = unsafe { std::mem::zeroed() };
+            // SAFETY: 结构足够大，句柄有效。
+            let ok = unsafe {
+                GetThreadTimes(
+                    handle,
+                    &mut created as *mut _ as *mut _,
+                    &mut exit as *mut _ as *mut _,
+                    &mut kernel as *mut _ as *mut _,
+                    &mut user as *mut _ as *mut _,
+                )
+            };
+            // SAFETY: 上面打开的句柄。
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+            if ok == 0 {
+                continue;
+            }
+            let quad = |f: &FT| (u64::from(f.1) << 32 | u64::from(f.0)) * 100; // 100ns → ns→µs/10
+            let now = (quad(&kernel) / 10, quad(&user) / 10); // µs
+            if let Some(old) = prev {
+                let d = (now.0.saturating_sub(old.0) + now.1.saturating_sub(old.1)) / 1000;
+                if d >= 1 {
+                    run_us += d;
+                } else {
+                    wait_us += 100;
+                }
+                ticks += 1;
+            }
+            prev = Some(now);
+            if ticks >= 50 {
+                WATCH_RUN.fetch_add(run_us, Ordering::Relaxed);
+                WATCH_WAIT.fetch_add(wait_us, Ordering::Relaxed);
+                run_us = 0;
+                wait_us = 0;
+                ticks = 0;
+            }
+        }
+    });
+}
+
 /// Notes something done to the host's objects ([`TRAIL`]); `what` is only
 /// run when the trail is kept.
 pub(crate) fn trail(what: impl FnOnce() -> String) {
@@ -10138,6 +10212,9 @@ impl Host {
         late: bool,
         publish: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        // RUN87-24：记录提交线程并启动一次监控（只读采样）。
+        SUBMITTER.store(thread_id(), Ordering::Relaxed);
+        watch_submitter();
         // With `VICTORY_COMING_AT_SUBMIT=1`, what the heap pass beside the
         // recording finds is waited for here, ahead of the submission lock,
         // and not at the list's close, where a recording thread waited for
@@ -16729,7 +16806,7 @@ impl Meter {
                  {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; \
                  raw view clamp (past end, shortened, sub-dword, unaligned) since start: SRV {raw_srv:?}, UAV {raw_uav:?}; \
                  binds dropped for lack of contiguous slots for fresh descriptor tables: {table_slot_drops_per_frame:.2}/frame \
-                 ({table_slot_drops} direct and indirect in this interval); RUN87-1: {lists_alive} host lists alive; RUN87-20: remap {remap_batches} batches / {remap_pages} pages / {remap_ms:.1} ms",
+                 ({table_slot_drops} direct and indirect in this interval); RUN87-1: {lists_alive} host lists alive; RUN87-20: remap {remap_batches} batches / {remap_pages} pages / {remap_ms:.1} ms; RUN87-24: submitting thread ran {watch_run} ms / waited {watch_wait} ms (5 s)",
                 picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                 picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                 picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
@@ -16738,6 +16815,8 @@ impl Meter {
                 remap_batches = crate::host::REMAP_BATCHES.load(Ordering::Relaxed),
                 remap_pages = crate::host::REMAP_PAGES.load(Ordering::Relaxed),
                 remap_ms = crate::host::REMAP_US.load(Ordering::Relaxed) as f64 / 1e3,
+                watch_run = crate::host::WATCH_RUN.swap(0, Ordering::Relaxed),
+                watch_wait = crate::host::WATCH_WAIT.swap(0, Ordering::Relaxed),
                 du0 = crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
                 du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
