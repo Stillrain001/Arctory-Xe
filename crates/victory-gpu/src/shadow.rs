@@ -258,6 +258,8 @@ fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
 struct Card {
+    /// RUN83：跨 list 追踪该副本的资源状态（录制时更新；初始 COMMON）。
+    state: std::sync::atomic::AtomicU32,
     /// The CPU mirror owns the storage that `data` points into. Title memory
     /// is copied into it as into any copy, and what changed in it goes to
     /// the card's side before the next submission.
@@ -1118,6 +1120,7 @@ fn card_late_windows() {
         let mut shadow = Shadow::new(on_card, old.data, gpu, start, len);
         shadow.window = true;
         shadow.card = Some(Card {
+            state: std::sync::atomic::AtomicU32::new(0),
             staging: CardCpu::Shared(old.buffer.clone()),
             before: std::sync::OnceLock::new(),
             before_lock: Mutex::new(()),
@@ -7831,8 +7834,11 @@ impl Shadow {
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
     /// card side's bytes from before if made yet, and their size.
-    pub(crate) fn card_sides(&self) -> Option<(Option<&ID3D12Resource>, Option<&ID3D12Resource>, u64)> {
-        let card = self.card.as_ref()?;
+    /// RUN83：卡侧副本的状态（资源级、跨 list）。
+    pub(crate) fn card_state(&self) -> Option<&std::sync::atomic::AtomicU32> {
+        self.card.as_ref().map(|c| &c.state)
+    }
+    pub(crate) fn card_sides(&self) -> Option<(Option<&ID3D12Resource>, Option<&ID3D12Resource>, u64)> {        let card = self.card.as_ref()?;
         let before = card.before.get().map(|(b, _)| b);
         Some((card.staging.shared(), before, card.size))
     }
@@ -8105,6 +8111,7 @@ impl Shadow {
         let mut shadow = Shadow::new(none(), data, 0, start, len);
         if card {
             shadow.card = Some(Card {
+                state: std::sync::atomic::AtomicU32::new(0),
                 staging: CardCpu::Shared(none()),
                 before: std::sync::OnceLock::new(),
                 before_lock: Mutex::new(()),
@@ -8329,6 +8336,7 @@ mod land_tests {
         unsafe { std::ptr::write_bytes(data, 0, len) };
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
         shadow.card = Some(Card {
+            state: std::sync::atomic::AtomicU32::new(0),
             staging: super::CardCpu::Shared(buffer),
             before: std::sync::OnceLock::new(),
             before_lock: Mutex::new(()),
@@ -9068,6 +9076,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             }
             tracing::info!(start = format_args!("{:#x}", key.0), len, "a buffer's host copy is in the card's memory");
             Card {
+                state: std::sync::atomic::AtomicU32::new(0),
                 staging,
                 before: std::sync::OnceLock::new(),
                 before_lock: Mutex::new(()),
@@ -9483,6 +9492,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
+        state: std::sync::atomic::AtomicU32::new(0),
         staging,
         before: std::sync::OnceLock::new(),
         before_lock: Mutex::new(()),
@@ -9633,6 +9643,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
             crate::host::name(cpu, || format!("title memory {start:#x}+{len:#x}"));
         }
         Card {
+            state: std::sync::atomic::AtomicU32::new(0),
             staging,
             before: std::sync::OnceLock::new(),
             before_lock: Mutex::new(()),
