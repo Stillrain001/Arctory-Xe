@@ -11163,8 +11163,38 @@ impl HostList {
         }
     }
 
+    /// RUN79: 内存压力下的紧急回收（思想取自 victory-amd 的
+    /// `emergency_reclaim`，用基线已有的原语实现；
+    /// `VICTORY_EMERGENCY_RECLAIM=1` 开启，默认关，便于单变量 A/B）。
+    fn emergency_reclaim() {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| {
+            std::env::var_os("VICTORY_EMERGENCY_RECLAIM").is_some_and(|v| v == "1")
+        }) {
+            return;
+        }
+        static LAST: Mutex<u64> = Mutex::new(0);
+        let now = now_ms();
+        {
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if now.saturating_sub(*last) < 250 {
+                return;
+            }
+            *last = now;
+        }
+        if !crate::residency::critical_commit() {
+            return;
+        }
+        send::trim();
+        crate::shadow::let_go_idle();
+        crate::texture::let_go_idle();
+        crate::resource::let_go_idle();
+        tracing::warn!("RUN79: emergency reclaim (commit critical)");
+    }
+
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
+        Self::emergency_reclaim();
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
         self.leave_mesh();
