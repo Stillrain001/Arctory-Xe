@@ -8473,6 +8473,9 @@ impl Host {
                     // card do them one after the other.
                     let mut sent = Vec::new();
                     let mut transitioned = Vec::new();
+                    // RUN83：list 级状态追踪（参照 host/send.rs::record）。
+                    // 每个副本记录"本 list 中到目前的实际状态"，绑定处据此判断。
+                    let mut states: Vec<(*mut std::ffi::c_void, D3D12_RESOURCE_STATES)> = Vec::new();
                     if let Some(own) = &own {
                         // Only the private snapshot is immutable for the entire
                         // asynchronous transfer. Keep shared staging on DIRECT.
@@ -8523,6 +8526,10 @@ impl Host {
                                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                                 ));
                             }
+                            states.push((raw, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+                        } else {
+                            // 本 list 没复制它：状态由别处决定（私有快照写回后是 COMMON）。
+                            states.push((shadow.buffer.as_raw(), D3D12_RESOURCE_STATE_COMMON));
                         }
                     }
                     if !sent.is_empty() {
@@ -8537,6 +8544,24 @@ impl Host {
                         let (Some(before_gpu), size) = (shadow.card_before_gpu(), shadow.card_hash_size()) else {
                             continue;
                         };
+                        // RUN83：绑定为 SRV 前，**按追踪到的实际状态**决定是否需要转换
+                        // （已转过的跳过——避免 527；没转的转——避免 538）。
+                        let raw = shadow.buffer.as_raw();
+                        let was = states
+                            .iter()
+                            .find(|(r, _)| *r == raw)
+                            .map(|(_, s)| *s)
+                            .unwrap_or(D3D12_RESOURCE_STATE_COMMON);
+                        if was != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE {
+                            list.ResourceBarrier(&[transition(
+                                &shadow.buffer,
+                                was,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            )]);
+                            if let Some(e) = states.iter_mut().find(|(r, _)| *r == raw) {
+                                e.1 = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                            }
+                        }
                         // No twin (it cost the card the copy's size again,
                         // 399 MB in run 75): `before` holds a 128-bit hash
                         // of each 64 KiB piece. The pieces just sent up are
