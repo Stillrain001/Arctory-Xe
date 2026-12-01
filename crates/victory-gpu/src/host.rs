@@ -8533,6 +8533,22 @@ impl Host {
                     let differs_gpu = shared.differs.0.GetGPUVirtualAddress();
                     let jobs_gpu = shared.jobs.0.GetGPUVirtualAddress();
                     let jobs_cap = (shared.jobs.2 / 8) as u32;
+                    // RUN73/527 续：`own.is_some()`（私有快照）时**本 list 不复制**
+                    // 任何副本（复制在 own 的 list 里，结束时它们是 COMMON），
+                    // 而下面会把它们绑为 SRV——**必须先转 COMMON → SRV**，
+                    // 否则 COPY_DEST/COMMON 被当 SRV 用（id=538）。
+                    if own.is_some() {
+                        let to_srv: Vec<_> = dirty
+                            .iter()
+                            .filter(|(s, _)| s.card_before_gpu().is_some())
+                            .map(|(s, _)| {
+                                transition(&s.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+                            })
+                            .collect();
+                        if !to_srv.is_empty() {
+                            crate::barstat::rb(list, &to_srv);
+                        }
+                    }
                     for (shadow, ranges) in &dirty {
                         let (Some(before_gpu), size) = (shadow.card_before_gpu(), shadow.card_hash_size()) else {
                             continue;
