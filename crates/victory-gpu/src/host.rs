@@ -1222,7 +1222,8 @@ pub(crate) fn watch_submitter() {
     }
     std::thread::spawn(|| {
         use windows_sys::Win32::System::Threading::{GetThreadTimes, OpenThread, THREAD_QUERY_INFORMATION};
-        let mut prev: Option<(u64, u64)> = None; // (kernel, user) in 100 ns
+        let mut prev: Option<(u64, u64)> = None; // (kernel, user) in µs
+        let mut last_stack = std::time::Instant::now() - std::time::Duration::from_secs(10);
         let mut run_us = 0u64;
         let mut wait_us = 0u64;
         let mut ticks = 0u32;
@@ -1278,8 +1279,81 @@ pub(crate) fn watch_submitter() {
                 wait_us = 0;
                 ticks = 0;
             }
+            // RUN87-25：连续 20 次（≈2 s）没有 CPU 增长 → 采一次跨线程调用栈。
+            if wait_us >= 2000 && last_stack.elapsed() >= std::time::Duration::from_secs(2) {
+                last_stack = std::time::Instant::now();
+                sample_submitter_stack(id);
+            }
         }
     });
+}
+
+/// RUN87-25：受控挂起提交线程，用 `StackWalk64` 采跨线程调用栈并解析符号。
+/// 只读诊断；挂起时长被记录。
+fn sample_submitter_stack(id: u32) {
+    use windows_sys::Win32::System::Diagnostics::Debug::{StackWalk64, STACKFRAME64};
+    use windows_sys::Win32::System::Threading::{OpenThread, SuspendThread, ResumeThread, THREAD_SUSPEND_RESUME};
+    use windows_sys::Win32::System::Diagnostics::Debug::GetThreadContext;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: 只读查询。
+    let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, id) };
+    if handle.is_null() {
+        return;
+    }
+    let began = std::time::Instant::now();
+    // SAFETY: 挂起目标线程以读取其上下文（受控、短暂）。
+    let suspended = unsafe { SuspendThread(handle) };
+    if suspended == u32::MAX {
+        // SAFETY: 关闭句柄。
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+        return;
+    }
+    let mut context: windows_sys::Win32::System::Diagnostics::Debug::CONTEXT = unsafe { std::mem::zeroed() };
+    // SAFETY: 线程已挂起，结构足够大。
+    let got = unsafe { GetThreadContext(handle, &mut context) };
+    let mut frames: Vec<String> = Vec::new();
+    if got != 0 {
+        let process = unsafe { GetCurrentProcess() };
+        let mut frame: STACKFRAME64 = unsafe { std::mem::zeroed() };
+        frame.AddrPC.Offset = context.Rip;
+        frame.AddrPC.Mode = 0;
+        frame.AddrStack.Offset = context.Rsp;
+        frame.AddrStack.Mode = 0;
+        frame.AddrFrame.Offset = context.Rbp;
+        frame.AddrFrame.Mode = 0;
+        for _ in 0..24 {
+            // SAFETY: 进程/线程句柄有效，上下文在手。
+            let ok = unsafe {
+                StackWalk64(
+                    0x8664, // IMAGE_FILE_MACHINE_AMD64
+                    process,
+                    handle,
+                    &mut frame as *mut _ as *mut _,
+                    &mut context as *mut _ as *mut _,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            if ok == 0 || frame.AddrPC.Offset == 0 {
+                break;
+            }
+            let at = frame.AddrPC.Offset;
+            let name = crate::timeline::report::name_at(at as usize)
+                .unwrap_or_else(|| format!("{at:#x}"));
+            frames.push(name);
+        }
+    }
+    // SAFETY: 恢复线程。
+    unsafe { ResumeThread(handle) };
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+    tracing::warn!(
+        elapsed_us = began.elapsed().as_micros() as u64,
+        suspended,
+        frames = ?frames.iter().take(12).collect::<Vec<_>>(),
+        "RUN87-25: submitting thread stack"
+    );
 }
 
 /// Notes something done to the host's objects ([`TRAIL`]); `what` is only

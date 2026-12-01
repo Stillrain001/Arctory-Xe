@@ -90,12 +90,23 @@ pub(super) struct Names {
     symbols: Option<Symbols>,
 }
 
+/// RUN87-25：为一个地址解析符号（懒加载；失败返回 None）。
+pub(crate) fn name_at(address: usize) -> Option<String> {
+    static ONCE: std::sync::OnceLock<Option<Symbols>> = std::sync::OnceLock::new();
+    let symbols = ONCE.get_or_init(|| Symbols::load());
+    symbols.as_ref().and_then(|s| s.name(address))
+}
+
 /// The system's symbol library (asked for when a timeline is written, not
 /// at start).
-struct Symbols {
+pub(crate) struct Symbols {
     from_address: unsafe extern "system" fn(*mut std::ffi::c_void, u64, *mut u64, *mut u8) -> i32,
     process: *mut std::ffi::c_void,
 }
+
+// RUN87-25：`Symbols` 只被只读使用；跨线程共享（`OnceLock`）需要 `Send`。
+unsafe impl Send for Symbols {}
+unsafe impl Sync for Symbols {}
 
 impl Symbols {
     fn load() -> Option<Symbols> {
