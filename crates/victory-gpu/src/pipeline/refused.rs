@@ -101,6 +101,8 @@ pub(crate) fn read_caps(device: &ID3D12Device) {
     }
     if let Some(o) = feature::<D3D12_FEATURE_DATA_D3D12_OPTIONS3>(device, D3D12_FEATURE_D3D12_OPTIONS3) {
         caps.barycentrics = o.BarycentricsSupported.as_bool();
+        // 路径 B：把宿主能力告诉翻译器（不支持 → 自动 attr）。
+        victory_shader::emit::set_barycentrics(caps.barycentrics);
     }
     if let Some(o) = feature::<D3D12_FEATURE_DATA_D3D12_OPTIONS4>(device, D3D12_FEATURE_D3D12_OPTIONS4) {
         caps.native16 = o.Native16BitShaderOpsSupported.as_bool();

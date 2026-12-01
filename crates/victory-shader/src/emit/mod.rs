@@ -105,6 +105,12 @@ mod lds;
 #[cfg(test)]
 mod lds_loop_tests;
 mod lower;
+/// 路径 B：`SV_Barycentrics` 规避 + 宿主能力接口。
+pub mod ps_interp;
+/// 把宿主能力（`caps.barycentrics`）告诉翻译器。
+pub fn set_barycentrics(v: bool) {
+    ps_interp::set_support(v);
+}
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -5007,6 +5013,29 @@ mod barycentric_tests {
             .collect();
         indices.sort();
         assert_eq!(indices, [0, 1], "{inputs:?}");
+        validate(&shader);
+    }
+
+    /// 路径 B：宿主不支持 barycentrics 时，像素程序改从一个 `noperspective`
+    /// 的 `VICTORY_BARY` 属性读重心权重，且不再声明 `SV_Barycentrics`。
+    #[test]
+    fn attr_mode_reads_the_rebuilt_barycentric_input() {
+        ps_interp::set_override(Some(ps_interp::Mode::Attr));
+        ps_interp::set_rebuilt_override(Some(true));
+        let [e0, e1] = exp_mrt0(2);
+        let words = [v_add_f32(2, 0, 1), e0, e1, 0xBF81_0000];
+        let shader = pixel(&words, PERSP_CENTER).unwrap();
+        ps_interp::set_rebuilt_override(None);
+        ps_interp::set_override(None);
+        let (features, inputs) = parts(&shader);
+        assert_eq!(features & 0x2_0000, 0, "still declares Barycentrics: {inputs:?}");
+        assert!(inputs.iter().all(|e| e.kind != 28), "{inputs:?}");
+        let bary: Vec<_> = inputs.iter().filter(|e| e.name == "VICTORY_BARY").collect();
+        assert_eq!(bary.len(), 1, "{inputs:?}");
+        // arbitrary 语义、三通道。插值模式在 DXIL 签名 metadata 里（ISG1 容器
+        // 不含该字段）；此处设为 LinearNoperspective(4)，其语义由 bary_compat
+        // 的 GPU readback 测试独立验证。
+        assert_eq!((bary[0].kind, bary[0].cols), (0, 3));
         validate(&shader);
     }
 
