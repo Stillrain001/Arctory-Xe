@@ -897,6 +897,30 @@ fn idle_reclaim() -> bool {
 }
 
 /// Once a second, before a submission starts: lets go of what nothing
+/// RUN79: 内存压力下的紧急回收（思想取自 victory-amd 的 `emergency_reclaim`，
+/// 用基线已有原语实现；`VICTORY_EMERGENCY_RECLAIM=1` 开启，默认关）。
+/// 由 sweep 的 `pressured` 分支调用；此处只做冷却与回收。
+fn emergency_reclaim() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_EMERGENCY_RECLAIM").is_some_and(|v| v == "1")) {
+        return;
+    }
+    static LAST: Mutex<u64> = Mutex::new(0);
+    let now = now_ms();
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if now.saturating_sub(*last) < 250 {
+            return;
+        }
+        *last = now;
+    }
+    send::trim();
+    crate::shadow::let_go_idle();
+    crate::texture::let_go_idle();
+    crate::resource::let_go_idle();
+    tracing::warn!("RUN79: emergency reclaim (pressured)");
+}
+
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
 /// `VICTORY_SWEEP=0` keeps everything, as before.
@@ -937,6 +961,7 @@ fn sweep() {
         }
         trim_spare_uploads();
         trim_spare_chunks();
+        emergency_reclaim();
         crate::texback::sweep_read_backs();
         send::trim();
         crate::texture::trim_spare_linear();
@@ -11163,42 +11188,8 @@ impl HostList {
         }
     }
 
-    /// RUN79: 内存压力下的紧急回收（思想取自 victory-amd 的
-    /// `emergency_reclaim`，用基线已有的原语实现；
-    /// `VICTORY_EMERGENCY_RECLAIM=1` 开启，默认关，便于单变量 A/B）。
-    fn emergency_reclaim() {
-        static ON: OnceLock<bool> = OnceLock::new();
-        if !*ON.get_or_init(|| {
-            std::env::var_os("VICTORY_EMERGENCY_RECLAIM").is_some_and(|v| v == "1")
-        }) {
-            return;
-        }
-        static LAST: Mutex<u64> = Mutex::new(0);
-        let now = now_ms();
-        {
-            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-            if now.saturating_sub(*last) < 250 {
-                return;
-            }
-            *last = now;
-        }
-        // 触发条件放宽：提交临界，或物理空闲低于 2 GiB（基线阈值 1.5 GiB
-        // 在实机上从未达到，回收因此一次都没跑过）。
-        let tight = crate::residency::critical_commit()
-            || crate::residency::physical_free() < 2 << 30;
-        if !tight {
-            return;
-        }
-        send::trim();
-        crate::shadow::let_go_idle();
-        crate::texture::let_go_idle();
-        crate::resource::let_go_idle();
-        tracing::warn!("RUN79: emergency reclaim (commit critical or physical RAM tight)");
-    }
-
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
-        Self::emergency_reclaim();
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
         self.leave_mesh();
