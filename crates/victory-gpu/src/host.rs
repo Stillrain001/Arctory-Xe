@@ -11246,12 +11246,15 @@ impl HostList {
         if crate::switch::on("VICTORY_D3D12_DEBUG") {
             static CLOSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let seq = CLOSED.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(
-                seq,
-                thread = ?std::thread::current().id(),
-                list = ?self.list.as_raw(),
-                "RUN81: command list closed"
-            );
+            // 低频：每 512 次 close 记一条（实机上 close 可达每秒数千次）。
+            if seq % 512 == 0 {
+                tracing::warn!(
+                    seq,
+                    thread = ?std::thread::current().id(),
+                    list = ?self.list.as_raw(),
+                    "RUN81: command list closed"
+                );
+            }
         }
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
