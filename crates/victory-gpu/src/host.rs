@@ -8492,6 +8492,11 @@ impl Host {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
+                        // RUN73/527：**只在当前 list 真的对该副本做过复制时**才转状态。
+                        // 复制把副本留在 COPY_DEST，随后被当作 SRV 用——必须转；
+                        // 没复制（私有快照在别的 list 里复制）就不能声明
+                        // COPY_DEST→SRV，否则前状态与实际不符（id=527）。
+                        let mut copied = false;
                         if own.is_none() && !ranges.is_empty() {
                             if let Some(staging) = staging {
                                 for &(a, b) in ranges.iter() {
@@ -8501,18 +8506,14 @@ impl Host {
                                 let upload = self.snapshot_private_ranges(list, &shadow.buffer, shadow.card_data(), ranges);
                                 fallback_uploads.push(upload);
                             }
+                            copied = true;
                         }
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
                         crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
-                        // RUN73：只要往卡侧副本写过（COPY_DEST），随后它就会
-                        // 被当作 SRV 绑定，必须转状态——不再要求 `before` 存在
-                        // （未声明 shader 写入的副本此前会漏掉转换，Debug Layer
-                        // 报数千次 "invalid for use as a root shader resource"），
-                        // 也不再限定 `own.is_none()`（私有快照路径同样会漏）。
-                        if !ranges.is_empty() {
+                        if copied {
                             let raw = shadow.buffer.as_raw();
                             if !transitioned.contains(&raw) {
                                 transitioned.push(raw);
