@@ -11182,14 +11182,18 @@ impl HostList {
             }
             *last = now;
         }
-        if !crate::residency::critical_commit() {
+        // 触发条件放宽：提交临界，或物理空闲低于 2 GiB（基线阈值 1.5 GiB
+        // 在实机上从未达到，回收因此一次都没跑过）。
+        let tight = crate::residency::critical_commit()
+            || crate::residency::physical_free() < 2 << 30;
+        if !tight {
             return;
         }
         send::trim();
         crate::shadow::let_go_idle();
         crate::texture::let_go_idle();
         crate::resource::let_go_idle();
-        tracing::warn!("RUN79: emergency reclaim (commit critical)");
+        tracing::warn!("RUN79: emergency reclaim (commit critical or physical RAM tight)");
     }
 
     pub(crate) fn close(&self) {
