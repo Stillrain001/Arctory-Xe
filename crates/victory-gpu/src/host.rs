@@ -16932,6 +16932,28 @@ impl Host {
             copy.reset();
             copy.keep(texture);
             let list = &copy.list;
+            // E4 诊断（只在这里读回 base 平面，看宿主在合成前拿到的是什么）。
+            #[cfg(all(windows, feature = "diagnostics"))]
+            if crate::capture::plane_readback_frame(frame)
+                && crate::capture::plane_readback_dir().is_some()
+                && state_u32 != u32::MAX
+            {
+                let pre = vec![transition(
+                    texture,
+                    D3D12_RESOURCE_STATES(state_u32 as i32),
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )];
+                crate::barstat::rb(list, &pre);
+                if let Some((buffer, fp)) = crate::capture::read_back(&self.device, list, texture) {
+                    crate::capture::save_plane(frame, &buffer, &fp);
+                }
+                let post = vec![transition(
+                    texture,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATES(state_u32 as i32),
+                )];
+                crate::barstat::rb(list, &post);
+            }
             let composed = if let Some((base_fmt, over)) = planes {
                 if let Some((over, ..)) = over {
                     copy.keep(over);
