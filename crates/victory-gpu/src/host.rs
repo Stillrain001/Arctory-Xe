@@ -1465,6 +1465,8 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             text.push_str(&format!("; device removed: {e}"));
             log_removal_context();
         }
+        // RUN81：**先**取完整摘要（`log_messages()` 会清空队列，必须在前）。
+        text.push_str(&host.log_messages_detailed(8));
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
             None if host.messages.is_none() => text.push_str(
@@ -1472,8 +1474,6 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             ),
             None => {}
         }
-        // RUN81：移除路径下输出完整 InfoQueue 摘要（前 8 条 + 未读计数）。
-        text.push_str(&host.log_messages_detailed(8));
     }
     tracing::error!("{text}");
     // Tests have no log: the reason goes to their output.
