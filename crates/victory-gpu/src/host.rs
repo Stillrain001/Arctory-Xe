@@ -1195,6 +1195,24 @@ fn trail_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TRAIL").is_none_or(|v| v != "0"))
 }
 
+/// P3：把 TRAIL（统一时间线）转成文本——设备移除时随诊断一起输出。
+/// 每条：`+µs 线程 事件`，**按时间顺序**，保留最近 [`TRAIL_MOST`] 条。
+pub(crate) fn dump_trail() -> String {
+    if !trail_on() {
+        return String::new();
+    }
+    let mut trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
+    if trail.is_empty() {
+        return "; timeline: none".to_owned();
+    }
+    let base = trail.front().map(|e| e.0).unwrap_or(0);
+    let mut text = format!("; timeline ({} events, µs since first):", trail.len());
+    for (at, thread, what) in trail.iter() {
+        text.push_str(&format!("\n  +{} thread {} {what}", at.saturating_sub(base), thread));
+    }
+    text
+}
+
 /// Microseconds since the first call.
 pub(crate) fn now_us() -> u64 {
     static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
@@ -1616,6 +1634,9 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         }
         // RUN81：**先**取完整摘要（`log_messages()` 会清空队列，必须在前）。
         text.push_str(&host.log_messages_detailed(8));
+        // P3：设备移除时转储统一时间线（TRAIL：时间戳+线程+事件），
+        // 使 DRED / 提交 / 资源状态事件关联到同一次异常。
+        text.push_str(&dump_trail());
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
             None if host.messages.is_none() => text.push_str(
@@ -10287,6 +10308,8 @@ impl Host {
         late: bool,
         publish: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        // P3：一条提交进入统一时间线。
+        trail(|| format!("submit {} lists", runs.len()));
         // RUN87-24：记录提交线程并启动一次监控（只读采样）。
         SUBMITTER.store(thread_id(), Ordering::Relaxed);
         watch_submitter();
@@ -18786,6 +18809,8 @@ pub(crate) fn transition(
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
 ) -> D3D12_RESOURCE_BARRIER {
+    // P3：资源状态转换进入统一时间线（低开销；`trail` 内部有开关）。
+    trail(|| format!("resource state {before:?} -> {after:?}"));
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
