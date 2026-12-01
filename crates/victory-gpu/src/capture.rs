@@ -309,9 +309,82 @@ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, ro
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
 }
 
+/// E4 诊断：`VICTORY_PLANE_READBACK=<dir>` 时，present 的 base 平面在合成前被读回存图。
+pub(crate) fn plane_readback_dir() -> Option<&'static PathBuf> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        std::env::var_os("VICTORY_PLANE_READBACK")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    })
+    .as_ref()
+}
+
+/// 哪些帧做平面读回：`VICTORY_PLANE_READBACK_FRAMES`（逗号分隔）；未设则每 256 帧。
+pub(crate) fn plane_readback_frame(n: u64) -> bool {
+    static LIST: OnceLock<Option<Vec<u64>>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let v: Vec<u64> = std::env::var("VICTORY_PLANE_READBACK_FRAMES")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|x| x.trim().parse().ok())
+            .collect();
+        (!v.is_empty()).then_some(v)
+    });
+    match list {
+        Some(v) => v.contains(&n),
+        None => n >= 256 && n.is_power_of_two(),
+    }
+}
+
+/// 把一张读回的 8bit 颜色平面写成 PNG（全尺寸），放进 `VICTORY_PLANE_READBACK`。
+pub(crate) fn save_plane(frame: u64, buffer: &ID3D12Resource, f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
+    let Some(dir) = plane_readback_dir() else { return };
+    let fp = f.Footprint;
+    let bgra = matches!(
+        fp.Format,
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+    );
+    let rgba = matches!(
+        fp.Format,
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+    );
+    if !(bgra || rgba) {
+        tracing::warn!(format = fp.Format.0, "plane not saved: not 8-bit colour");
+        return;
+    }
+    // SAFETY: the copy finished before this is called; the mapping spans the rows.
+    unsafe {
+        let mut data = std::ptr::null_mut();
+        if buffer.Map(0, None, Some(&mut data)).is_err() {
+            return;
+        }
+        let pitch = fp.RowPitch as usize;
+        let mut raw = Vec::with_capacity((fp.Width as usize * 3 + 1) * fp.Height as usize);
+        for line in std::slice::from_raw_parts(data.cast::<u8>(), pitch * fp.Height as usize)
+            .chunks_exact(pitch)
+            .take(fp.Height as usize)
+        {
+            raw.push(0);
+            for p in line.chunks_exact(4).take(fp.Width as usize) {
+                if bgra {
+                    raw.extend([p[2], p[1], p[0]]);
+                } else {
+                    raw.extend_from_slice(&p[..3]);
+                }
+            }
+        }
+        buffer.Unmap(0, None);
+        let path = dir.join(format!("plane-{frame}.png"));
+        match std::fs::write(&path, encode(fp.Width, fp.Height, &raw)) {
+            Ok(()) => tracing::info!(path = %path.display(), width = fp.Width, height = fp.Height, "the present plane was read back"),
+            Err(e) => tracing::warn!(error = %e, path = %path.display(), "plane not saved"),
+        }
+    }
+}
+
 /// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size.
-fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    let Some(folder) = folder() else { return };
+fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {    let Some(folder) = folder() else { return };
     let (w, h) = ((width / 2).max(1), (height / 2).max(1));
     // Filter byte 0 per row, then RGB of every other pixel of every other row.
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
