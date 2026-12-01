@@ -918,7 +918,7 @@ fn emergency_reclaim() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
-    tracing::warn!("RUN79: emergency reclaim (pressured)");
+    tracing::warn!("RUN79: emergency reclaim (periodic)");
 }
 
 /// names any more (copies of windows of title memory, staging buffers,
@@ -954,6 +954,8 @@ fn sweep() {
     crate::residency::refresh();
     // (Every sweep: the send memory in use lately, which its trim keeps.)
     send::tick();
+    // RUN79：每次 sweep（每秒）尝试一次紧急回收（仅受冷却限制；默认关）。
+    emergency_reclaim();
     let pressured = crate::residency::pressured();
     if pressured {
         if idle_reclaim() {
@@ -961,7 +963,6 @@ fn sweep() {
         }
         trim_spare_uploads();
         trim_spare_chunks();
-        emergency_reclaim();
         crate::texback::sweep_read_backs();
         send::trim();
         crate::texture::trim_spare_linear();
