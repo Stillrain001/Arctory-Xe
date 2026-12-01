@@ -4292,6 +4292,158 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
 
+    /// P0-C：section 视图的 decommit 语义探针（只验证 Windows API 行为）。
+    #[test]
+    fn section_view_decommit_semantics() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MapViewOfFile3, UnmapViewOfFile2, VirtualAlloc2, VirtualFree,
+            VirtualQuery, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER, MEM_MAPPED,
+            MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
+            MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READWRITE,
+            SEC_COMMIT,
+        };
+        use windows_sys::Win32::System::Memory::{
+            MemExtendedParameterAddressRequirements, MEM_ADDRESS_REQUIREMENTS,
+        };
+        use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+
+        let mem = || {
+            #[repr(C)]
+            struct MCX {
+                pub cb: u32,
+                pub faults: u32,
+                pub peak_ws: usize,
+                pub ws: usize,
+                pub qpp_peak: usize,
+                pub qpp: usize,
+                pub qnpp_peak: usize,
+                pub qnpp: usize,
+                pub pagefile: usize,
+                pub peak_pagefile: usize,
+                pub private: usize,
+            }
+            // SAFETY: 输出结构由调用提供，尺寸足够。
+            let mut mc: MCX = unsafe { std::mem::zeroed() };
+            mc.cb = std::mem::size_of::<MCX>() as u32;
+            // SAFETY: 伪句柄；结构足够大（>= PROCESS_MEMORY_COUNTERS_EX）。
+            let ok = unsafe {
+                GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut mc).cast(), mc.cb)
+            };
+            // 系统提交总量（含 mapped section 的提交；PrivateUsage 不含它）。
+            let mut ms: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+            ms.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            let sys_commit = if unsafe { GlobalMemoryStatusEx(&raw mut ms) } != 0 {
+                ((ms.ullTotalPageFile - ms.ullAvailPageFile) / 1048576) as f64
+            } else {
+                -1.0
+            };
+            if ok != 0 {
+                format!(
+                    "进程Private={:.1}MB WS={:.1}MB  系统已提交={:.1}MB",
+                    mc.private as f64 / 1048576.0,
+                    mc.ws as f64 / 1048576.0,
+                    sys_commit
+                )
+            } else {
+                "mem?".to_string()
+            }
+        };
+
+        const SIZE: usize = 64 << 20;
+        unsafe {
+            let sec = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_COMMIT,
+                0,
+                SIZE as u32,
+                std::ptr::null(),
+            );
+            assert!(!sec.is_null(), "CreateFileMappingW failed");
+            println!("开始: {}", mem());
+            let ph = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                SIZE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                0,
+                PAGE_NOACCESS,
+            );
+            assert!(!ph.is_null(), "placeholder failed");
+            println!("placeholder=0x{:x}  {}", ph as usize, mem());
+            let v = MapViewOfFile3(
+                sec,
+                GetCurrentProcess(),
+                ph,
+                0,
+                SIZE,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            assert_eq!(v.Value as usize, ph as usize, "view is not at the placeholder");
+            let p = v.Value as *mut u8;
+            for i in 0..64 {
+                *p.add(i) = i as u8;
+            }
+            let mut back = [0u8; 64];
+            std::ptr::copy_nonoverlapping(p, back.as_mut_ptr(), 64);
+            assert!(back.iter().enumerate().all(|(i, b)| *b == i as u8), "write/read");
+            println!("写入并校验一致  {}", mem());
+
+            // B：保留占位地解映射
+            let ok = UnmapViewOfFile2(
+                GetCurrentProcess(),
+                MEMORY_MAPPED_VIEW_ADDRESS { Value: ph as *mut _ },
+                MEM_PRESERVE_PLACEHOLDER,
+            );
+            println!("B unmap={ok} err={:?}  {}", mem(), std::io::Error::last_os_error());
+            // unmap 后该地址的状态（应仍是 placeholder）
+            let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            let n = VirtualQuery(ph as *const _, &mut info, std::mem::size_of_val(&info));
+            println!(
+                "unmap后查询: n={n} state=0x{:x} type=0x{:x} size={} prot=0x{:x}",
+                info.State, info.Type, info.RegionSize, info.Protect
+            );
+
+            // 重新映射回原地址（带地址约束）
+            let mut req = MEM_ADDRESS_REQUIREMENTS {
+                LowestStartingAddress: ph as *mut _,
+                HighestEndingAddress: (ph as usize + SIZE - 1) as *mut _,
+                Alignment: 0,
+            };
+            let _ = &mut req;
+            // 与生产 show_as 相同：base 直接给原 placeholder 地址，不做约束。
+            let v2 = MapViewOfFile3(
+                sec,
+                GetCurrentProcess(),
+                ph,
+                0,
+                SIZE,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            println!(
+                "B remap=0x{:x} (期望 0x{:x}) err={:?}  {}",
+                v2.Value as usize,
+                ph as usize,
+                std::io::Error::last_os_error(),
+                mem()
+            );
+            if !v2.Value.is_null() {
+                let mut b4 = [0u8; 64];
+                std::ptr::copy_nonoverlapping(v2.Value as *const u8, b4.as_mut_ptr(), 64);
+                let same = b4.iter().enumerate().all(|(i, b)| *b == i as u8);
+                println!("B 重映射后前16={:?}  逐字节一致={}", &b4[..16], same);
+            }
+            println!("结束: {}", mem());
+            let _ = CloseHandle(sec);
+        }
+    }
+
     fn query(address: *const c_void) -> BasicInformation {
         // SAFETY: plain data; zero is a valid value.
         let mut info: BasicInformation = unsafe { std::mem::zeroed() };
