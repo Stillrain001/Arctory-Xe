@@ -1258,10 +1258,11 @@ pub(crate) fn watch_submitter() {
             if ok == 0 {
                 continue;
             }
-            let quad = |f: &FT| (u64::from(f.1) << 32 | u64::from(f.0)) * 100; // 100ns → ns→µs/10
-            let now = (quad(&kernel) / 10, quad(&user) / 10); // µs
+            // FILETIME 的单位是 100 ns；除以 10 得微秒。
+            let quad = |f: &FT| (u64::from(f.1) << 32 | u64::from(f.0)) / 10; // µs
+            let now = (quad(&kernel), quad(&user)); // µs
             if let Some(old) = prev {
-                let d = (now.0.saturating_sub(old.0) + now.1.saturating_sub(old.1)) / 1000;
+                let d = (now.0.saturating_sub(old.0) + now.1.saturating_sub(old.1)) / 1000; // ms
                 if d >= 1 {
                     run_us += d;
                 } else {
