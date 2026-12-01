@@ -1472,6 +1472,8 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             ),
             None => {}
         }
+        // RUN81：移除路径下输出完整 InfoQueue 摘要（前 8 条 + 未读计数）。
+        text.push_str(&host.log_messages_detailed(8));
     }
     tracing::error!("{text}");
     // Tests have no log: the reason goes to their output.
@@ -10932,6 +10934,49 @@ impl Host {
         unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(0)
     }
 
+    /// RUN81：设备移除时的**完整** InfoQueue 摘要（前 N 条，含 ID/Severity/
+    /// Category/Description，并标注是否还有未读消息）。
+    /// 只在 `host::fail()` 中调用——`log_messages()` 在提交路径也会跑，
+    /// 不能在那里产生高频输出。
+    pub(crate) fn log_messages_detailed(&self, n: usize) -> String {
+        let Some(queue) = &self.messages else {
+            return "; no info queue".to_owned();
+        };
+        let mut text = String::new();
+        let total;
+        // SAFETY: 每条消息按队列报告的长度读入，随后清空队列。
+        unsafe {
+            total = queue.GetNumStoredMessages();
+            for i in 0..total.min(n as u64) {
+                let mut size = 0;
+                if queue.GetMessage(i, None, &mut size).is_err() || size == 0 {
+                    continue;
+                }
+                let mut buffer = vec![0u64; size.div_ceil(8)];
+                let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                if queue.GetMessage(i, Some(message), &mut size).is_ok() {
+                    let m = &*message;
+                    let body = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength);
+                    let body = String::from_utf8_lossy(body);
+                    let body = body.trim_end_matches('\0');
+                    text.push_str(&format!(
+                        "; [{}] id={} sev={} cat={} {}",
+                        i,
+                        m.ID.0,
+                        m.Severity.0,
+                        m.Category.0,
+                        body
+                    ));
+                }
+            }
+            queue.ClearStoredMessages();
+        }
+        if total > n as u64 {
+            text.push_str(&format!("; ... {} more messages not read", total - n as u64));
+        }
+        text
+    }
+
     /// Moves the debug layer's messages into our log; returns the first
     /// error among them.
     pub(crate) fn log_messages(&self) -> Option<String> {
@@ -11196,6 +11241,18 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
+        // RUN81：低频记录（每个列表一次；仅诊断构建 + DEBUG 开关）。
+        #[cfg(feature = "diagnostics")]
+        if crate::switch::on("VICTORY_D3D12_DEBUG") {
+            static CLOSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = CLOSED.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                seq,
+                thread = ?std::thread::current().id(),
+                name = ?self.name,
+                "RUN81: command list closed"
+            );
+        }
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
         self.leave_mesh();
