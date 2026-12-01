@@ -2420,6 +2420,7 @@ static PRELUDES: Mutex<Vec<(Prelude, u64)>> = Mutex::new(Vec::new());
 
 impl Drop for HostList {
     fn drop(&mut self) {
+        LISTS_ALIVE.fetch_sub(1, Ordering::Relaxed);
         crate::streamline::discard_pending(*self.upscale.get_mut());
         if self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
             PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
@@ -2447,6 +2448,8 @@ fn prelude_pool() -> bool {
 
 /// Preludes alive (held by a list or kept), for the memory line.
 pub(crate) static PRELUDES_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// RUN87-1：存活的 HostList 数（场景切换诊断；创建 +1，Drop -1）。
+pub(crate) static LISTS_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether the new host list each of the title's lists gets when it is
 /// submitted is left open for the title's next reset ([`HostList::leave_open`];
@@ -7939,6 +7942,7 @@ impl Host {
             }
             // The list is open and empty: its run is timed from here.
             let meter = crate::cardmeter::begin(&list, crate::cardmeter::Kind::Lists).raw();
+            LISTS_ALIVE.fetch_add(1, Ordering::Relaxed);
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
                 list7: list.cast::<ID3D12GraphicsCommandList7>().ok(),
@@ -16721,11 +16725,12 @@ impl Meter {
                  {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; \
                  raw view clamp (past end, shortened, sub-dword, unaligned) since start: SRV {raw_srv:?}, UAV {raw_uav:?}; \
                  binds dropped for lack of contiguous slots for fresh descriptor tables: {table_slot_drops_per_frame:.2}/frame \
-                 ({table_slot_drops} direct and indirect in this interval)",
+                 ({table_slot_drops} direct and indirect in this interval); RUN87-1: {lists_alive} host lists alive",
                 picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                 picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                 picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
                 picked_away = crate::draw::HEAP_TEXTURES_AWAY.load(Ordering::Relaxed),
+                lists_alive = crate::host::LISTS_ALIVE.load(Ordering::Relaxed),
                 du0 = crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
                 du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
