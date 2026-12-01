@@ -10969,7 +10969,7 @@ impl Host {
                     ));
                 }
             }
-            queue.ClearStoredMessages();
+            // 注意：**不**清空队列——随后 `log_messages()` 还要取首条错误。
         }
         if total > n as u64 {
             text.push_str(&format!("; ... {} more messages not read", total - n as u64));
