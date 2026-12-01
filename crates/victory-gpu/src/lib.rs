@@ -20,6 +20,8 @@ mod ahead;
 #[cfg(windows)]
 mod alias_rt;
 #[cfg(windows)]
+#[cfg(test)]
+mod bary_compat;
 mod barstat;
 mod ambient;
 #[cfg(windows)]

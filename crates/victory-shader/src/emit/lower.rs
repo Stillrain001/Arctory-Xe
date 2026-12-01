@@ -3086,6 +3086,12 @@ impl<'a> Lower<'a> {
     /// shortcut: triangles only; on lines and points the console's i and j
     /// are not checked against the host's weights.
     fn barycentric(&mut self, kind: Barycentric, index: u8) -> Val {
+        // 路径 B：宿主不支持 `SV_Barycentrics`（Intel Arc）时，改从 VS/mesh
+        // 输出的 `noperspective` 属性读屏幕空间重心坐标（见 `rebuilt_barycentric`）。
+        if super::ps_interp::attr() && super::ps_interp::rebuilt_bary_enabled() {
+            super::ps_interp::fallback_weight();
+            return self.rebuilt_barycentric(index);
+        }
         let Some(mode) = interp_mode(kind) else {
             return Val::Missing("pull-model barycentrics");
         };
@@ -3132,6 +3138,107 @@ impl<'a> Lower<'a> {
         e.interp = mode;
         self.s.flags |= flags::BARYCENTRICS;
         self.load_any_input(id, index + 1)
+    }
+
+    /// 路径 B：从一个 `noperspective` 的任意属性读重心权重（i、j）。
+    /// 该属性由 VS/mesh 用同名同序号输出（见 [`Self::store_bary_weights`]）。
+    fn rebuilt_barycentric(&mut self, index: u8) -> Val {
+        let id = self.bary_input();
+        self.load_any_input(id, index + 1)
+    }
+
+    /// 找/建承载重心权重的 PS 输入元素。名称固定，供两侧配对。
+    fn bary_input(&mut self) -> usize {
+        const NAME: &str = "VICTORY_BARY";
+        if let Some(id) = self.s.inputs.iter().position(|e| e.kind == 0 && e.name == NAME) {
+            return id;
+        }
+        let free = self
+            .s
+            .inputs
+            .iter()
+            .filter_map(|e| e.row)
+            .map(|r| r + 1)
+            .max()
+            .unwrap_or(0);
+        self.s.inputs.push(SigElement {
+            name: NAME.into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 4, // DXIL LinearNoperspective：屏幕空间线性
+            row: Some(free),
+            col: 0,
+            cols: 3,
+            usage: 0,
+            half: false,
+        });
+        self.s.inputs.len() - 1
+    }
+
+    /// 路径 B：VS/mesh 为配对的像素程序写出重心权重。每个顶点/lane 写
+    /// `(w0,w1,w2)`，其中 `w[k] = 1`，`k` = 顶点在图元内的序号。像素侧以
+    /// `noperspective` 插值即得屏幕空间重心坐标，与 `SV_Barycentrics` 等价。
+    fn store_bary_weights(&mut self, mesh: bool) -> Result<(), Why> {
+        const NAME: &str = "VICTORY_BARY";
+        let id = match self.s.outputs.iter().position(|o| o.kind == 0 && o.name == NAME) {
+            Some(id) => id,
+            None => {
+                let free = self
+                    .s
+                    .outputs
+                    .iter()
+                    .filter_map(|o| o.row)
+                    .map(|r| r + 1)
+                    .max()
+                    .unwrap_or(0);
+                self.s.outputs.push(SigElement {
+                    name: NAME.into(),
+                    index: 0,
+                    kind: 0,
+                    comp: 9,
+                    // 与 PS 输入一致：noperspective（屏幕空间线性）。
+                    interp: 4,
+                    row: Some(free),
+                    col: 0,
+                    cols: 3,
+                    usage: 0,
+                    half: false,
+                });
+                self.s.outputs.len() - 1
+            }
+        };
+        // 顶点序号：mesh 的 lane 即顶点；VS 用 SV_VertexID。
+        let vid = if mesh {
+            self.mesh_thread()
+        } else {
+            match self.input(Input::VertexId) {
+                Val::I32(v) => v,
+                _ => return Err("a vertex id the signature lacks"),
+            }
+        };
+        let three = self.s.m.i32(3);
+        let k = self.s.m.bin(self.cur, Bin::URem, vid, three);
+        for c in 0..3u8 {
+            let cc = self.s.m.i32(u32::from(c));
+            let eq = self.s.m.cmp(self.cur, pred::EQ, k, cc);
+            let wide = self.s.m.cast(self.cur, Cast::ZExt, eq, self.s.t.i32);
+            let f = self.s.m.cast(self.cur, Cast::UiToFp, wide, self.s.t.f32);
+            let x = self.as_int(f);
+            let el = &mut self.s.outputs[id];
+            el.usage |= 1 << c;
+            let (name, opcode): (&str, u32) = if mesh {
+                ("storeVertexOutput.f32", 171)
+            } else {
+                ("storeOutput.f32", 5)
+            };
+            let mut args = vec![self.s.m.i32(id as u32), self.s.m.i32(0), self.s.m.i8(c), x];
+            if mesh {
+                args.push(self.mesh_thread());
+            }
+            self.s.op(self.cur, name, Attr::NoUnwind, self.s.t.void, opcode, &args);
+        }
+        Ok(())
     }
 
     fn i32_of(&mut self, v: Value) -> Result<V, Why> {
@@ -14413,6 +14520,10 @@ impl<'a> Lower<'a> {
                 opcode,
                 &args,
             );
+        }
+        // 路径 B：宿主不支持 barycentrics 时，为配对的像素程序写出重心权重。
+        if super::ps_interp::attr() && !self.s.pixel && super::ps_interp::rebuilt_bary_enabled() {
+            self.store_bary_weights(mesh)?;
         }
         self.end_guarded(at, &[]);
         Ok(())
