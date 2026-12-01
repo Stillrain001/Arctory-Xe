@@ -11249,7 +11249,7 @@ impl HostList {
             tracing::warn!(
                 seq,
                 thread = ?std::thread::current().id(),
-                name = ?self.name,
+                list = ?self.list.as_raw(),
                 "RUN81: command list closed"
             );
         }
