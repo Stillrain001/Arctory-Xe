@@ -276,9 +276,23 @@ impl QueueTrace {
     }
 
     pub(crate) fn removed(&self, hr: u32) {
+        let Some(journal) = journal() else { return };
         if let Some(queue) = self.0 {
-            publish(DirectKind::DeviceRemoved, Some(EventObject::Queue(queue)), None, [u64::from(hr), 0, 0]);
+            // First-use registration takes the registry try-lock. On a
+            // fault, reuse only a producer this thread already owns.
+            let published = PRODUCER.try_with(|slot| {
+                let mut producer = slot.try_borrow_mut().ok()?;
+                Some(producer.as_mut()?.direct(
+                    DirectKind::DeviceRemoved, Some(EventObject::Queue(queue)), None, [u64::from(hr), 0, 0],
+                ))
+            });
+            if !matches!(published, Ok(Some(_))) {
+                journal.note_unregistered();
+            }
         }
+        // The original failure handler can terminate immediately. Copying
+        // or persisting this frozen journal belongs to a separate caller.
+        journal.freeze();
     }
 }
 
@@ -308,22 +322,34 @@ pub(crate) fn observe(fence: &ID3D12Fence, completed: u64, source: Observation, 
     publish(DirectKind::Completion, fence_object(slot), wait, [completed, flags, source as u64]);
 }
 
-/// Cold error handling. A busy reader can prevent snapshot export, but can
-/// never prevent freezing. The path is unique, outside game/shader caches.
-pub(crate) fn persist_removed() {
-    use std::io::Write;
-    let Some(snapshot) = freeze_direct_queue() else {
-        if journal().is_some() {
-            tracing::warn!("DIRECT journal frozen; registry busy, snapshot not written");
+#[cfg(test)]
+pub(crate) fn removal_test_journal() -> Option<&'static Journal> {
+    journal()
+}
+
+#[cfg(test)]
+pub(crate) fn fill_removal_test_channel() {
+    PRODUCER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let producer = slot.as_mut().unwrap();
+        for _ in 1..SLOTS {
+            producer.record(super::EventKind::OBJECT_CREATED, None, None).unwrap();
         }
-        return;
-    };
-    let path = std::env::temp_dir().join(format!("victory-direct-{}-{}.vgjournal",
-        std::process::id(), super::Timestamp::now().ticks()));
-    let result = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)
-        .and_then(|mut file| file.write_all(&snapshot.to_bytes()));
-    match result {
-        Ok(()) => tracing::error!(path = %path.display(), "DIRECT journal snapshot"),
-        Err(error) => tracing::warn!(%error, path = %path.display(), "could not write DIRECT journal snapshot"),
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn take_removal_test_producer() -> Producer {
+    PRODUCER.with(|slot| slot.borrow_mut().take().unwrap())
+}
+
+#[cfg(test)]
+pub(crate) mod removal_guard {
+    use std::cell::Cell;
+
+    thread_local! { pub(crate) static ACTIVE: Cell<bool> = const { Cell::new(false) }; }
+
+    pub(crate) fn assert_outside(operation: &str) {
+        ACTIVE.with(|active| assert!(!active.get(), "{operation} inside device removal"));
     }
 }

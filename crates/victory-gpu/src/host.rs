@@ -1660,12 +1660,12 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     if let Some(host) = host() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            text.push_str(&format!("; device removed: {e}"));
-            #[cfg(feature = "diagnostics")]
-            {
-                host.direct_queue.removed(e.code().0 as u32);
-                direct_host::persist_removed();
-            }
+            append_device_removed(
+                &mut text,
+                &e,
+                #[cfg(feature = "diagnostics")]
+                &host.direct_queue,
+            );
             log_removal_context();
         }
         // RUN81：**先**取完整摘要（`log_messages()` 会清空队列，必须在前）。
@@ -1681,15 +1681,34 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             None => {}
         }
     }
+    finish_host_failure(&text, &ON_FAILURE)
+}
+
+fn append_device_removed(
+    text: &mut String,
+    error: &windows::core::Error,
+    #[cfg(feature = "diagnostics")] queue: &direct_host::QueueTrace,
+) {
+    use std::fmt::Write;
+    let _ = write!(text, "; device removed: {error}");
+    #[cfg(feature = "diagnostics")]
+    queue.removed(error.code().0 as u32);
+}
+
+fn finish_host_failure(text: &str, callback: &OnceLock<fn(&str) -> !>) -> ! {
     tracing::error!("{text}");
     // Tests have no log: the reason goes to their output.
     #[cfg(test)]
     eprintln!("host GPU failure: {text}");
-    match ON_FAILURE.get() {
-        Some(report) => report(&text),
+    match callback.get() {
+        Some(report) => report(text),
         None => std::process::abort(),
     }
 }
+
+#[cfg(test)]
+#[path = "host/removal_tests.rs"]
+mod removal_tests;
 
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 

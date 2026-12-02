@@ -71,6 +71,8 @@ impl JournalSnapshot {
     /// then v2's unregistered-count word, 32-byte thread headers, and
     /// event records. V2 records append three words to the v1 envelope.
     pub fn to_bytes(&self) -> Vec<u8> {
+        #[cfg(all(test, windows, feature = "diagnostics"))]
+        super::direct_host::removal_guard::assert_outside("snapshot encoding");
         let mut out = Vec::new();
         out.extend_from_slice(&MAGIC);
         let version = if self.unregistered_events != 0 || self.threads.iter().any(|row| row.payloads.iter().any(|p| *p != [0; 3])) { V2 } else { V1 };

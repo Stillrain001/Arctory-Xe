@@ -219,12 +219,16 @@ impl Journal {
     /// Called once by the thread that will own this producer. OS TID is
     /// optional metadata from the caller and may be reused.
     pub fn register_current(&self, os_tid: Option<u32>) -> Result<Producer, RegisterError> {
+        #[cfg(all(test, windows, feature = "diagnostics"))]
+        super::direct_host::removal_guard::assert_outside("thread registration");
         let mut registry = self.0.registry.lock().unwrap_or_else(|e| e.into_inner());
         self.register(&mut registry, os_tid)
     }
 
     /// First-use registration for callers that cannot wait for a consumer.
     pub fn try_register_current(&self, os_tid: Option<u32>) -> Result<Producer, RegisterError> {
+        #[cfg(all(test, windows, feature = "diagnostics"))]
+        super::direct_host::removal_guard::assert_outside("thread registration");
         let mut registry = match self.0.registry.try_lock() {
             Ok(registry) => registry,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -271,6 +275,8 @@ impl Journal {
     /// Copies the unread events. While running this observes channels one
     /// at a time. Freeze first for a stable cut of their committed events.
     pub fn snapshot(&self) -> JournalSnapshot {
+        #[cfg(all(test, windows, feature = "diagnostics"))]
+        super::direct_host::removal_guard::assert_outside("snapshot");
         let mut registry = self.0.registry.lock().unwrap_or_else(|e| e.into_inner());
         self.capture(&mut registry, false)
     }
@@ -278,18 +284,28 @@ impl Journal {
     /// Takes unread events and reclaims exited channels. Persist each
     /// returned snapshot if their events and per-thread statistics are needed.
     pub fn drain(&self) -> JournalSnapshot {
+        #[cfg(all(test, windows, feature = "diagnostics"))]
+        super::direct_host::removal_guard::assert_outside("drain");
         let mut registry = self.0.registry.lock().unwrap_or_else(|e| e.into_inner());
         self.capture(&mut registry, true)
     }
 
     /// Capture without blocking if another reader owns the registry.
     pub fn try_snapshot(&self) -> Option<JournalSnapshot> {
+        #[cfg(all(test, windows, feature = "diagnostics"))]
+        super::direct_host::removal_guard::assert_outside("try_snapshot");
         let mut registry = match self.0.registry.try_lock() {
             Ok(registry) => registry,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
         Some(self.capture(&mut registry, false))
+    }
+
+    #[cfg(all(test, windows, feature = "diagnostics"))]
+    pub(crate) fn with_removal_test_registry_held(&self, test: impl FnOnce()) {
+        let _registry = self.0.registry.lock().unwrap();
+        test();
     }
 
     fn capture(&self, registry: &mut Registry, consume: bool) -> JournalSnapshot {
