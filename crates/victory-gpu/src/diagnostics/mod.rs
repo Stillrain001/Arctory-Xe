@@ -5,18 +5,25 @@ mod clock;
 mod event;
 mod identity;
 mod journal;
+mod direct;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) mod direct_host;
 mod snapshot;
 
 pub use clock::{ClockSource, TimeUnit, Timestamp};
 pub use event::{DiagnosticEvent, EventDecodeError, EventKind, EventObject};
 pub use identity::{
     AllocationGeneration, CommandListId, CommandListIdentity, CommandListRecording, DescriptorHeapId,
-    EventId, FenceId, QueueId, RecordingGeneration, ResourceAllocation, ResourceId, ResourceIdentity,
+    EventId, ExecuteBatchId, FenceId, QueueId, RecordingGeneration, ResourceAllocation, ResourceId, ResourceIdentity,
     ThreadInstanceId,
 };
 
 pub use journal::{Journal, JournalConfigError, Producer, PublishError, RegisterError};
 pub use snapshot::{JournalSnapshot, SnapshotDecodeError, ThreadInfo, ThreadSnapshot};
+
+pub use direct::{Batch, BatchMember, DirectTimeline, DirectKind, Observation, SignalEvidence, WaitOutcome};
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use direct_host::{drain_direct_queue, snapshot_direct_queue, freeze_direct_queue};
 
 #[cfg(test)]
 mod tests;

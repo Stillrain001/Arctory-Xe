@@ -498,21 +498,23 @@ fn look_for_stale() {
 
 /// Sends `list` (recorded by `f`) and waits for it.
 fn run(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
-    let (allocator, list) = host.make_prelude()?;
+    let prelude = host.make_prelude()?;
+    let Prelude { allocator, list, .. } = &prelude;
     // SAFETY: objects of our own, waited for before they go.
     unsafe {
         allocator.Reset().ok()?;
-        list.Reset(&allocator, None).ok()?;
-        f(&list);
-        list.Close().ok()?;
+        reset_direct_list(list, allocator).ok()?;
+        f(list);
+        close_direct_list(list).ok()?;
         let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        #[cfg(feature = "diagnostics")]
+        let _trace = direct_host::FenceTrace::new(&fence);
         let event = CreateEventW(None, false, false, None).ok()?;
         crate::host::before_send(&host.queue);
-        host.queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
-        let done = host.queue.Signal(&fence, 1).and_then(|()| fence.SetEventOnCompletion(1, event));
-        if done.is_ok() {
-            WaitForSingleObject(event, INFINITE);
-        }
+        let batch = host.execute_direct(&[Some(list.cast().ok()?)], DirectSource::UploadCheck);
+        let done = host.signal_direct(&fence, 1, batch).and_then(|()| {
+            set_direct_event_and_wait(&fence, 1, event).map(|_| ())
+        });
         let _ = CloseHandle(event);
         done.ok()
     }

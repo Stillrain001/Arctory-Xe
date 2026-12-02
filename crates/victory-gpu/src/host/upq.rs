@@ -267,9 +267,10 @@ mod tests {
             let bounce = slot.bounce().unwrap();
             let width = bounce.GetDesc().Width;
             let back = host.read_back_buffer(32).unwrap();
-            let (alloc, list) = host.make_prelude().unwrap();
+            let prelude = host.make_prelude().unwrap();
+            let super::super::Prelude { allocator: alloc, list, .. } = &prelude;
             alloc.Reset().unwrap();
-            list.Reset(&alloc, None).unwrap();
+            list.Reset(alloc, None).unwrap();
             list.CopyBufferRegion(&back, 0, bounce, 0, 16);
             list.CopyBufferRegion(&back, 16, bounce, (SIZE - 16) as u64, 16);
             list.Close().unwrap();
@@ -298,7 +299,8 @@ mod tests {
             let (source, data) = host.upload_buffer(1024).unwrap();
             let (readback, result) = host.shared_buffer(1024).unwrap();
             let card = host.uav_buffer(1024).unwrap();
-            let (allocator, list) = host.make_prelude().unwrap();
+            let prelude = host.make_prelude().unwrap();
+            let super::super::Prelude { allocator, list, .. } = &prelude;
             let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             assert!(send(host, &host.queue, &source, 0).is_none());
             assert!(send(host, &host.queue, &source, (512 << 20) + 1).is_none());
@@ -306,7 +308,7 @@ mod tests {
                 let expected: Vec<u8> = (0..1024).map(|i| (i as u8).wrapping_mul(37).wrapping_add(round as u8)).collect();
                 std::ptr::copy_nonoverlapping(expected.as_ptr(), data, 1024);
                 allocator.Reset().unwrap();
-                list.Reset(&allocator, None).unwrap();
+                list.Reset(allocator, None).unwrap();
                 // Unaligned sizes/offsets, separated ranges, and a repeated source span.
                 let slot = send(host, &host.queue, &source, 1024).expect("copy queue must upload");
                 let bounce = slot.bounce().unwrap();

@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-use super::Host;
+use super::{Host, Observation, close_direct_list, direct_host};
 
 /// Query/list pairs kept in the ring; reuse is guarded by their actual fence.
 const SPANS: usize = 512;
@@ -23,6 +23,7 @@ pub(super) struct Spans {
     _back: ID3D12Resource,
     /// The mapped results, two a submission.
     data: usize,
+    _direct_lists: Vec<direct_host::ListTrace>,
     lists: Vec<ID3D12CommandList>,
     ticks_per_ms: f64,
     next: usize,
@@ -114,6 +115,7 @@ impl Host {
         let i = spans.next;
         // SAFETY: a plain query of the fence that follows this ring's lists.
         let completed = unsafe { self.fence.GetCompletedValue() };
+        direct_host::observe(&self.fence, completed, Observation::SpanSlot, None);
         let Some(read) = reserve_slot(&mut spans.last_fence[i], completed, target) else {
             spans.sums.skipped += 1;
             return None;
@@ -154,19 +156,23 @@ impl Host {
             back.Map(0, None, Some(&mut data))?;
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
             let mut lists = Vec::with_capacity(2 * SPANS);
+            let mut direct_lists = Vec::with_capacity(2 * SPANS);
             for i in 0..2 * SPANS as u32 {
                 let list: ID3D12GraphicsCommandList =
                     device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                let direct = direct_host::ListTrace::new(&list);
                 list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, i);
                 list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, i, 1, &back, u64::from(i) * 8);
-                list.Close()?;
+                close_direct_list(&list)?;
                 lists.push(list.cast()?);
+                direct_lists.push(direct);
             }
             Ok(Spans {
                 _allocator: allocator,
                 _heap: heap,
                 _back: back,
                 data: data as usize,
+                _direct_lists: direct_lists,
                 lists,
                 ticks_per_ms: self.queue.GetTimestampFrequency()? as f64 / 1000.0,
                 next: 0,

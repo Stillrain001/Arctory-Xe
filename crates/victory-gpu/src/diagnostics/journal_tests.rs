@@ -249,8 +249,8 @@ fn snapshot_wire_round_trips_committed_events_threads_and_losses() {
         Err(SnapshotDecodeError::Truncated),
     );
     let mut unknown = bytes.clone();
-    unknown[8] = 2;
-    assert_eq!(JournalSnapshot::from_bytes(&unknown), Err(SnapshotDecodeError::UnsupportedVersion(2)));
+    unknown[8] = 3;
+    assert_eq!(JournalSnapshot::from_bytes(&unknown), Err(SnapshotDecodeError::UnsupportedVersion(3)));
     let mut wrong_thread = bytes;
     wrong_thread[56 + 32 + 24..56 + 32 + 32].copy_from_slice(&other.thread().id.get().to_le_bytes());
     assert_eq!(JournalSnapshot::from_bytes(&wrong_thread), Err(SnapshotDecodeError::WrongEventThread));

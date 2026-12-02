@@ -1,0 +1,329 @@
+//! Main DIRECT queue instrumentation. COM addresses are temporary lookup
+//! keys for live owners. They never enter the event stream.
+
+use std::cell::RefCell;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+
+use windows::Win32::Graphics::Direct3D12::{ID3D12CommandList, ID3D12Fence, ID3D12GraphicsCommandList};
+use windows::core::{Interface, Result as WindowsResult};
+
+use super::{
+    CommandListIdentity, CommandListId, CommandListRecording, DirectKind, EventId, EventObject,
+    ExecuteBatchId, FenceId, Journal, JournalSnapshot, Observation, Producer, QueueId,
+    RecordingGeneration, WaitOutcome,
+};
+
+const LANES: u32 = 64;
+const SLOTS: u32 = 4096;
+const PROBES: usize = 16;
+const DIRECT: u64 = 0;
+const NO_VALUE: u64 = 0;
+static JOURNAL: OnceLock<Option<Journal>> = OnceLock::new();
+thread_local! { static PRODUCER: RefCell<Option<Producer>> = const { RefCell::new(None) }; }
+
+fn journal() -> Option<&'static Journal> {
+    JOURNAL.get()?.as_ref()
+}
+
+pub fn snapshot_direct_queue() -> Option<JournalSnapshot> {
+    journal().map(Journal::snapshot)
+}
+
+pub fn drain_direct_queue() -> Option<JournalSnapshot> {
+    journal().map(Journal::drain)
+}
+
+pub fn freeze_direct_queue() -> Option<JournalSnapshot> {
+    let journal = journal()?;
+    journal.freeze();
+    journal.try_snapshot()
+}
+
+fn publish(
+    kind: DirectKind, object: Option<EventObject>, related: Option<EventId>, payload: [u64; 3],
+) -> Option<EventId> {
+    let journal = journal()?;
+    match PRODUCER.try_with(|slot| {
+        let mut slot = slot.try_borrow_mut().ok()?;
+        if slot.is_none() {
+            // SAFETY: this Win32 query reads only the calling thread's TID.
+            let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+            *slot = journal.try_register_current(Some(tid)).ok();
+        }
+        slot.as_mut().map(|p| p.direct(kind, object, related, payload))
+    }) {
+        Ok(Some(result)) => result.ok(),
+        _ => {
+            journal.note_unregistered();
+            None
+        }
+    }
+}
+
+struct Slot {
+    key: AtomicUsize,
+    id: AtomicU64,
+    value: AtomicU64,
+}
+
+impl Slot {
+    const fn empty() -> Self {
+        Self { key: AtomicUsize::new(0), id: AtomicU64::new(0), value: AtomicU64::new(0) }
+    }
+}
+
+struct Table<const N: usize>([Slot; N]);
+
+impl<const N: usize> Table<N> {
+    const fn new() -> Self {
+        assert!(N.is_power_of_two() && N >= PROBES);
+        Self([const { Slot::empty() }; N])
+    }
+
+    fn candidates(&'static self, key: usize) -> impl Iterator<Item = &'static Slot> {
+        let start = (key >> 4).wrapping_mul(0x9e3779b1) ^ (key >> 17);
+        (0..PROBES).map(move |i| &self.0[(start.wrapping_add(i)) & (N - 1)])
+    }
+
+    fn insert(&'static self, key: usize, id: u64, value: u64) -> Option<Lease> {
+        for slot in self.candidates(key) {
+            // Live objects have one owner. Reserve the cell before setting
+            // its fields; release publishes them together via the key.
+            if slot.key.compare_exchange(0, 1, Relaxed, Relaxed).is_ok() {
+                slot.id.store(id, Relaxed);
+                slot.value.store(value, Relaxed);
+                slot.key.store(key, Release);
+                return Some(Lease(slot));
+            }
+        }
+        None
+    }
+
+    fn find(&'static self, key: usize) -> Option<&'static Slot> {
+        // Callers hold the D3D object alive and its diagnostic owner lives
+        // through the API call. A missing lease is reported as Unknown.
+        self.candidates(key).find(|slot| slot.key.load(Acquire) == key)
+    }
+}
+
+struct Lease(&'static Slot);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.key.store(0, Release);
+    }
+}
+
+static LISTS: Table<8192> = Table::new();
+static FENCES: Table<256> = Table::new();
+const OPEN: u64 = 1;
+
+pub(crate) struct ListTrace(Option<Lease>);
+
+fn list_object(slot: &Slot, value: u64) -> Option<EventObject> {
+    Some(EventObject::CommandList(CommandListRecording {
+        id: CommandListId::from_raw(slot.id.load(Relaxed))?,
+        generation: RecordingGeneration::from_raw(value >> 2)?,
+    }))
+}
+
+impl ListTrace {
+    pub(crate) fn new(list: &ID3D12GraphicsCommandList) -> Self {
+        let created = || {
+            journal()?;
+            let identity = CommandListIdentity::allocate()?.recording();
+            let key = list.as_raw() as usize;
+            let lease = LISTS.insert(key, identity.id.get(), (identity.generation.get() << 2) | OPEN);
+            publish(DirectKind::CommandListCreated, Some(EventObject::CommandList(identity)), None,
+                [DIRECT, u64::from(lease.is_some()), 0]);
+            lease
+        };
+        Self(created())
+    }
+}
+
+pub(crate) fn reset_begin(list: &ID3D12GraphicsCommandList) -> Option<EventId> {
+    journal()?;
+    let slot = LISTS.find(list.as_raw() as usize)?;
+    publish(DirectKind::ResetBegin, list_object(slot, slot.value.load(Relaxed)), None, [0; 3])
+}
+
+pub(crate) fn reset_end(list: &ID3D12GraphicsCommandList, begin: Option<EventId>, result: &WindowsResult<()>) {
+    if journal().is_none() { return; }
+    let Some(slot) = LISTS.find(list.as_raw() as usize) else { return };
+    let old = slot.value.load(Relaxed);
+    let (value, advanced) = super::direct::reset_state(old, result.is_ok());
+    slot.value.store(value, Relaxed);
+    publish(DirectKind::ResetEnd, list_object(slot, value), begin, [status(result), u64::from(advanced), 0]);
+}
+
+pub(crate) fn closed(list: &ID3D12GraphicsCommandList, result: &WindowsResult<()>) {
+    if journal().is_none() { return; }
+    let Some(slot) = LISTS.find(list.as_raw() as usize) else { return };
+    let value = super::direct::close_state(slot.value.load(Relaxed), result.is_ok());
+    slot.value.store(value, Relaxed);
+    publish(DirectKind::Closed, list_object(slot, value), None, [status(result), 0, 0]);
+}
+
+impl Drop for ListTrace {
+    fn drop(&mut self) {
+        if let Some(Lease(slot)) = &self.0 {
+            let object = list_object(slot, slot.value.load(Relaxed));
+            // Unpublish the live lookup before the host drops its COM field.
+            self.0 = None;
+            publish(DirectKind::CommandListReleased, object, None, [0; 3]);
+        }
+    }
+}
+
+pub(crate) struct FenceTrace(Option<Lease>);
+
+impl FenceTrace {
+    pub(crate) fn new(fence: &ID3D12Fence) -> Self {
+        let create = || {
+            journal()?;
+            let id = FenceId::allocate()?;
+            let lease = FENCES.insert(fence.as_raw() as usize, id.get(), 0);
+            publish(DirectKind::FenceCreated, Some(EventObject::Fence(id)), None,
+                [0, u64::from(lease.is_some()), 0]);
+            lease
+        };
+        Self(create())
+    }
+}
+
+impl Drop for FenceTrace {
+    fn drop(&mut self) {
+        self.0 = None;
+    }
+}
+
+fn fence_slot(fence: &ID3D12Fence) -> Option<&'static Slot> {
+    journal()?;
+    FENCES.find(fence.as_raw() as usize)
+}
+
+fn fence_object(slot: &Slot) -> Option<EventObject> {
+    Some(EventObject::Fence(FenceId::from_raw(slot.id.load(Relaxed))?))
+}
+
+fn status(result: &WindowsResult<()>) -> u64 {
+    result.as_ref().err().map_or(0, |e| u64::from(e.code().0 as u32))
+}
+
+pub(crate) struct QueueTrace(Option<QueueId>);
+
+impl QueueTrace {
+    pub(crate) fn main() -> Self {
+        // opt-in and allocation happen once, at Host creation
+        let journal = JOURNAL.get_or_init(|| {
+            if !crate::asked_for!("VICTORY_DIRECT_JOURNAL") {
+                return None;
+            }
+            match Journal::new(LANES, SLOTS) {
+                Ok(journal) => Some(journal),
+                Err(error) => {
+                    tracing::warn!(?error, "could not allocate DIRECT journal");
+                    None
+                }
+            }
+        });
+        let queue = journal.as_ref().and_then(|_| QueueId::allocate());
+        if let Some(queue) = queue {
+            publish(DirectKind::QueueCreated, Some(EventObject::Queue(queue)), None, [DIRECT, 0, 0]);
+        }
+        Self(queue)
+    }
+
+    pub(crate) fn execute_begin(
+        &self, lists: &[Option<ID3D12CommandList>], source: u64, prior: Option<EventId>,
+    ) -> Option<(ExecuteBatchId, Option<EventId>)> {
+        let queue = self.0?;
+        let batch = ExecuteBatchId::allocate()?;
+        for (i, list) in lists.iter().enumerate() {
+            let slot = list.as_ref().and_then(|l| LISTS.find(l.as_raw() as usize));
+            let state = slot.map_or(0, |s| s.value.load(Relaxed));
+            publish(DirectKind::ExecuteMember, slot.and_then(|s| list_object(s, state)), None,
+                [batch.get(), i as u64, state & 3]);
+        }
+        let begin = publish(DirectKind::ExecuteBegin, Some(EventObject::Queue(queue)), prior,
+            [batch.get(), lists.len() as u64, source]);
+        Some((batch, begin))
+    }
+
+    pub(crate) fn execute_return(
+        &self, batch: Option<(ExecuteBatchId, Option<EventId>)>,
+    ) -> (Option<ExecuteBatchId>, Option<EventId>) {
+        let Some((batch, begin)) = batch else { return (None, None) };
+        let returned = publish(DirectKind::ExecuteReturn, self.0.map(EventObject::Queue), begin, [batch.get(), 0, 0]);
+        (Some(batch), returned)
+    }
+
+    pub(crate) fn signal_begin(
+        &self, fence: &ID3D12Fence, value: u64, batch: Option<ExecuteBatchId>, returned: Option<EventId>,
+    ) -> Option<EventId> {
+        let queue = self.0?;
+        publish(DirectKind::SignalBegin, fence_slot(fence).and_then(fence_object), returned,
+            [queue.get(), value, batch.map_or(NO_VALUE, ExecuteBatchId::get)])
+    }
+
+    pub(crate) fn signal_end(&self, fence: &ID3D12Fence, value: u64, begin: Option<EventId>, result: &WindowsResult<()>) {
+        if let Some(queue) = self.0 {
+            publish(DirectKind::SignalEnd, fence_slot(fence).and_then(fence_object), begin,
+                [queue.get(), value, status(result)]);
+        }
+    }
+
+    pub(crate) fn removed(&self, hr: u32) {
+        if let Some(queue) = self.0 {
+            publish(DirectKind::DeviceRemoved, Some(EventObject::Queue(queue)), None, [u64::from(hr), 0, 0]);
+        }
+    }
+}
+
+impl Drop for QueueTrace {
+    fn drop(&mut self) {
+        if let Some(queue) = self.0 {
+            publish(DirectKind::QueueDestroyed, Some(EventObject::Queue(queue)), None, [DIRECT, 0, 0]);
+        }
+    }
+}
+
+pub(crate) fn wait_begin(fence: &ID3D12Fence, value: u64) -> Option<EventId> {
+    let slot = fence_slot(fence)?;
+    publish(DirectKind::WaitBegin, fence_object(slot), None, [value, 0, 0])
+}
+
+pub(crate) fn wait_end(fence: &ID3D12Fence, value: u64, begin: Option<EventId>, outcome: WaitOutcome, detail: u32) {
+    if let Some(slot) = fence_slot(fence) {
+        publish(DirectKind::WaitEnd, fence_object(slot), begin, [value, outcome as u64, u64::from(detail)]);
+    }
+}
+
+pub(crate) fn observe(fence: &ID3D12Fence, completed: u64, source: Observation, wait: Option<EventId>) {
+    let Some(slot) = fence_slot(fence) else { return };
+    // The removal sentinel must never poison the numeric high watermark.
+    let flags = super::direct::observe_watermark(&slot.value, completed);
+    publish(DirectKind::Completion, fence_object(slot), wait, [completed, flags, source as u64]);
+}
+
+/// Cold error handling. A busy reader can prevent snapshot export, but can
+/// never prevent freezing. The path is unique, outside game/shader caches.
+pub(crate) fn persist_removed() {
+    use std::io::Write;
+    let Some(snapshot) = freeze_direct_queue() else {
+        if journal().is_some() {
+            tracing::warn!("DIRECT journal frozen; registry busy, snapshot not written");
+        }
+        return;
+    };
+    let path = std::env::temp_dir().join(format!("victory-direct-{}-{}.vgjournal",
+        std::process::id(), super::Timestamp::now().ticks()));
+    let result = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)
+        .and_then(|mut file| file.write_all(&snapshot.to_bytes()));
+    match result {
+        Ok(()) => tracing::error!(path = %path.display(), "DIRECT journal snapshot"),
+        Err(error) => tracing::warn!(%error, path = %path.display(), "could not write DIRECT journal snapshot"),
+    }
+}

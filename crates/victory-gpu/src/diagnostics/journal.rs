@@ -12,7 +12,8 @@ use super::{DiagnosticEvent, EventId, EventKind, EventObject, ThreadInstanceId, 
 const CLOSED: u64 = 1 << 63;
 const WRITING: u64 = 1 << 62;
 const POSITION: u64 = WRITING - 1;
-const SLOT_WORDS: usize = DiagnosticEvent::WIRE_SIZE / 8;
+const EVENT_WORDS: usize = DiagnosticEvent::WIRE_SIZE / 8;
+const SLOT_WORDS: usize = EVENT_WORDS + 3;
 const _: () = assert!(DiagnosticEvent::WIRE_SIZE.is_multiple_of(8));
 
 struct Slot([AtomicU64; SLOT_WORDS]);
@@ -22,18 +23,27 @@ impl Slot {
         Self(std::array::from_fn(|_| AtomicU64::new(0)))
     }
 
+    #[cfg(test)]
     fn write(&self, event: DiagnosticEvent) {
+        self.write_payload(event, [0; 3]);
+    }
+
+    fn write_payload(&self, event: DiagnosticEvent, payload: [u64; 3]) {
         for (dst, word) in self.0.iter().zip(event.to_bytes().as_chunks::<8>().0) {
             dst.store(u64::from_le_bytes(*word), Relaxed);
         }
+        for (dst, word) in self.0[EVENT_WORDS..].iter().zip(payload) {
+            dst.store(word, Relaxed);
+        }
     }
 
-    fn read(&self) -> DiagnosticEvent {
+    fn read(&self) -> (DiagnosticEvent, [u64; 3]) {
         let mut bytes = [0; DiagnosticEvent::WIRE_SIZE];
         for (dst, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(&self.0) {
             *dst = word.load(Relaxed).to_le_bytes();
         }
-        DiagnosticEvent::from_bytes(&bytes).expect("the ring only publishes encoded diagnostic events")
+        let event = DiagnosticEvent::from_bytes(&bytes).expect("the ring only publishes encoded diagnostic events");
+        (event, std::array::from_fn(|i| self.0[EVENT_WORDS + i].load(Relaxed)))
     }
 }
 
@@ -118,7 +128,7 @@ impl Channel {
         let end = head & POSITION;
         let tail = self.tail.load(Relaxed);
         let len = (end.wrapping_sub(tail) & POSITION) as usize;
-        let events = (0..len).map(|offset| self.slot(tail + offset as u64).read()).collect();
+        let (events, payloads) = (0..len).map(|offset| self.slot(tail + offset as u64).read()).unzip();
         if consume {
             // No producer may reuse these slots until their reads finish.
             self.tail.store(end, Release);
@@ -129,6 +139,7 @@ impl Channel {
             dropped_full: self.full.load(Relaxed) & !CLOSED,
             incomplete_at_freeze: head & (CLOSED | WRITING) == (CLOSED | WRITING),
             events,
+            payloads,
         }
     }
 }
@@ -146,6 +157,7 @@ struct Inner {
     registry: Mutex<Registry>,
     closing: AtomicBool,
     frozen: AtomicBool,
+    unregistered: AtomicU64,
 }
 
 /// An independent collector with a fixed pool of per-thread buffers.
@@ -162,6 +174,7 @@ pub enum RegisterError {
     Frozen,
     NoFreeChannel,
     IdExhausted,
+    Busy,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -199,6 +212,7 @@ impl Journal {
             }),
             closing: AtomicBool::new(false),
             frozen: AtomicBool::new(false),
+            unregistered: AtomicU64::new(0),
         })))
     }
 
@@ -206,6 +220,20 @@ impl Journal {
     /// optional metadata from the caller and may be reused.
     pub fn register_current(&self, os_tid: Option<u32>) -> Result<Producer, RegisterError> {
         let mut registry = self.0.registry.lock().unwrap_or_else(|e| e.into_inner());
+        self.register(&mut registry, os_tid)
+    }
+
+    /// First-use registration for callers that cannot wait for a consumer.
+    pub fn try_register_current(&self, os_tid: Option<u32>) -> Result<Producer, RegisterError> {
+        let mut registry = match self.0.registry.try_lock() {
+            Ok(registry) => registry,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Err(RegisterError::Busy),
+        };
+        self.register(&mut registry, os_tid)
+    }
+
+    fn register(&self, registry: &mut Registry, os_tid: Option<u32>) -> Result<Producer, RegisterError> {
         if self.0.closing.load(Acquire) {
             return Err(RegisterError::Frozen);
         }
@@ -229,29 +257,49 @@ impl Journal {
         for channel in &self.0.channels {
             channel.freeze();
         }
+        self.0.unregistered.fetch_or(CLOSED, AcqRel);
         self.0.frozen.store(true, Release);
+    }
+
+    /// Report an attempted publication without a producer channel.
+    pub fn note_unregistered(&self) {
+        let _ = self.0.unregistered.fetch_update(Relaxed, Relaxed, |count| {
+            (count & CLOSED == 0).then(|| (count + 1).min(CLOSED - 1))
+        });
     }
 
     /// Copies the unread events. While running this observes channels one
     /// at a time. Freeze first for a stable cut of their committed events.
     pub fn snapshot(&self) -> JournalSnapshot {
-        self.capture(false)
+        let mut registry = self.0.registry.lock().unwrap_or_else(|e| e.into_inner());
+        self.capture(&mut registry, false)
     }
 
     /// Takes unread events and reclaims exited channels. Persist each
     /// returned snapshot if their events and per-thread statistics are needed.
     pub fn drain(&self) -> JournalSnapshot {
-        self.capture(true)
+        let mut registry = self.0.registry.lock().unwrap_or_else(|e| e.into_inner());
+        self.capture(&mut registry, true)
     }
 
-    fn capture(&self, consume: bool) -> JournalSnapshot {
-        let mut registry = self.0.registry.lock().unwrap_or_else(|e| e.into_inner());
+    /// Capture without blocking if another reader owns the registry.
+    pub fn try_snapshot(&self) -> Option<JournalSnapshot> {
+        let mut registry = match self.0.registry.try_lock() {
+            Ok(registry) => registry,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(self.capture(&mut registry, false))
+    }
+
+    fn capture(&self, registry: &mut Registry, consume: bool) -> JournalSnapshot {
         let mut snapshot = JournalSnapshot {
             frozen: self.0.frozen.load(Acquire),
             reclaimed_threads: registry.reclaimed_threads,
             reclaimed_full_drops: registry.reclaimed_full_drops,
             reclaimed_incomplete: registry.reclaimed_incomplete,
             rejected_registrations: registry.rejected_registrations,
+            unregistered_events: self.0.unregistered.load(Relaxed) & !CLOSED,
             threads: Vec::new(),
         };
         for index in 0..registry.owners.len() {
@@ -293,6 +341,12 @@ impl Producer {
         object: Option<EventObject>,
         related: Option<EventId>,
     ) -> Result<EventId, PublishError> {
+        self.record_payload(kind, object, related, [0; 3])
+    }
+
+    pub(super) fn record_payload(
+        &mut self, kind: EventKind, object: Option<EventObject>, related: Option<EventId>, payload: [u64; 3],
+    ) -> Result<EventId, PublishError> {
         if self.inner.closing.load(Acquire) {
             return Err(PublishError::Frozen);
         }
@@ -302,7 +356,7 @@ impl Producer {
             channel.cancel(position);
             return Err(PublishError::IdExhausted);
         };
-        channel.slot(position).write(event);
+        channel.slot(position).write_payload(event, payload);
         channel.commit(position)?;
         Ok(event.id())
     }

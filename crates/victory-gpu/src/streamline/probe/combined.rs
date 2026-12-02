@@ -22,6 +22,8 @@ pub(super) struct Combined {
     /// against the compositor comes from the shared direct queue, and
     /// `fence` reaching `fenced` says the list's last run is done.
     asynchronous: bool,
+    #[cfg(feature = "diagnostics")]
+    _direct_fence: crate::diagnostics::direct_host::FenceTrace,
     fence: ID3D12Fence,
     fenced: u64,
 }
@@ -198,23 +200,42 @@ impl Combined {
         Ok(Self { out, overlay, depth, motion, camera, textures, list, mode,
             colour, moving: std::env::var("VICTORY_CHECK_MOTION").as_deref() == Ok("1"), edge: render[0]/2, staging: Vec::new(),
             evaluations: 0, skip: std::env::var("VICTORY_CHECK_SKIP_EVALUATE").is_ok_and(|v| v == "1"),
-            asynchronous: asynchronous(), fence, fenced: 0 })
+            asynchronous: asynchronous(),
+            #[cfg(feature = "diagnostics")]
+            _direct_fence: crate::diagnostics::direct_host::FenceTrace::new(&fence),
+            fence, fenced: 0 })
     }
 
     /// Blocks until the last unwaited SR submission has run (none: at once).
     pub(super) fn wait(&self) {
+        #[cfg(feature = "diagnostics")]
+        use crate::diagnostics::{Observation, WaitOutcome, direct_host};
         // SAFETY: our fence; a null event makes the call block until the value is reached.
         unsafe {
             if self.fenced == 0 { return; }
             let completed = self.fence.GetCompletedValue();
+            #[cfg(feature = "diagnostics")]
+            direct_host::observe(&self.fence, completed, Observation::Probe, None);
             if completed == u64::MAX {
                 crate::host::fail(format_args!("combined SR: device removed while waiting for {}", self.fenced));
             }
             if completed < self.fenced {
+                #[cfg(feature = "diagnostics")]
+                let begun = direct_host::wait_begin(&self.fence, self.fenced);
                 if let Err(e) = self.fence.SetEventOnCompletion(self.fenced, windows::Win32::Foundation::HANDLE::default()) {
+                    #[cfg(feature = "diagnostics")]
+                    direct_host::wait_end(&self.fence, self.fenced, begun, WaitOutcome::Failed, e.code().0 as u32);
                     crate::host::fail(format_args!("combined SR: fence wait failed: {e}"));
                 }
                 let completed = self.fence.GetCompletedValue();
+                #[cfg(feature = "diagnostics")]
+                {
+                    direct_host::observe(&self.fence, completed, Observation::AfterWait, begun);
+                    let outcome = if completed == u64::MAX { WaitOutcome::Removed }
+                        else if completed < self.fenced { WaitOutcome::Short }
+                        else { WaitOutcome::Reached };
+                    direct_host::wait_end(&self.fence, self.fenced, begun, outcome, 0);
+                }
                 if completed == u64::MAX || completed < self.fenced {
                     crate::host::fail(format_args!("combined SR: fence {completed} did not reach {}", self.fenced));
                 }

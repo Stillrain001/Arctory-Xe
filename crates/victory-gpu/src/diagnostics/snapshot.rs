@@ -6,7 +6,9 @@ use std::collections::BTreeSet;
 use super::{DiagnosticEvent, EventDecodeError, ThreadInstanceId};
 
 const MAGIC: [u8; 8] = *b"VGJOURNL";
-const VERSION: u16 = 1;
+const V1: u16 = 1;
+const V2: u16 = 2;
+const PAYLOAD_SIZE: usize = 24;
 const THREAD_HEADER: usize = 32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -24,6 +26,14 @@ pub struct ThreadSnapshot {
     pub incomplete_at_freeze: bool,
     /// Unread, committed events in this producer's publication order.
     pub events: Vec<DiagnosticEvent>,
+    pub(super) payloads: Vec<[u64; 3]>,
+}
+
+impl ThreadSnapshot {
+    pub fn payload(&self, index: usize) -> Option<[u64; 3]> {
+        self.events.get(index)?;
+        Some(self.payloads.get(index).copied().unwrap_or_default())
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -37,6 +47,7 @@ pub struct JournalSnapshot {
     pub reclaimed_incomplete: u64,
     /// Registrations rejected because all channels were assigned.
     pub rejected_registrations: u64,
+    pub unregistered_events: u64,
     /// Rows are in channel order. Neither this order nor event IDs specify
     /// cross-thread publication, execution or queue order.
     pub threads: Vec<ThreadSnapshot>,
@@ -57,11 +68,13 @@ pub enum SnapshotDecodeError {
 
 impl JournalSnapshot {
     /// Little-endian header, five u64s (four counters and thread count),
-    /// then 32-byte thread headers and their v1 event envelopes.
+    /// then v2's unregistered-count word, 32-byte thread headers, and
+    /// event records. V2 records append three words to the v1 envelope.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&MAGIC);
-        out.extend_from_slice(&VERSION.to_le_bytes());
+        let version = if self.unregistered_events != 0 || self.threads.iter().any(|row| row.payloads.iter().any(|p| *p != [0; 3])) { V2 } else { V1 };
+        out.extend_from_slice(&version.to_le_bytes());
         out.extend_from_slice(&[u8::from(self.frozen), 0, 0, 0, 0, 0]);
         for value in [
             self.reclaimed_threads,
@@ -72,6 +85,9 @@ impl JournalSnapshot {
         ] {
             out.extend_from_slice(&value.to_le_bytes());
         }
+        if version == V2 {
+            out.extend_from_slice(&self.unregistered_events.to_le_bytes());
+        }
         for row in &self.threads {
             out.extend_from_slice(&row.thread.id.get().to_le_bytes());
             out.extend_from_slice(&row.thread.os_tid.unwrap_or(0).to_le_bytes());
@@ -81,8 +97,13 @@ impl JournalSnapshot {
             out.extend_from_slice(&[flags, 0, 0, 0]);
             out.extend_from_slice(&row.dropped_full.to_le_bytes());
             out.extend_from_slice(&(row.events.len() as u64).to_le_bytes());
-            for event in &row.events {
+            for (index, event) in row.events.iter().enumerate() {
                 out.extend_from_slice(&event.to_bytes());
+                if version == V2 {
+                    for word in row.payload(index).unwrap_or_default() {
+                        out.extend_from_slice(&word.to_le_bytes());
+                    }
+                }
             }
         }
         out
@@ -96,7 +117,7 @@ impl JournalSnapshot {
             return Err(InvalidHeader);
         }
         let version = u16::from_le_bytes(reader.take()?);
-        if version != VERSION {
+        if version != V1 && version != V2 {
             return Err(UnsupportedVersion(version));
         }
         let [frozen, reserved @ ..] = reader.take::<6>()?;
@@ -108,6 +129,7 @@ impl JournalSnapshot {
         let reclaimed_incomplete = reader.word()?;
         let rejected_registrations = reader.word()?;
         let count = reader.count(THREAD_HEADER)?;
+        let unregistered_events = if version == V2 { reader.word()? } else { 0 };
         let mut threads = Vec::new();
         threads.try_reserve_exact(count).map_err(|_| AllocationFailed)?;
         let mut seen = BTreeSet::new();
@@ -119,9 +141,12 @@ impl JournalSnapshot {
                 return Err(InvalidThread);
             }
             let dropped_full = reader.word()?;
-            let count = reader.count(DiagnosticEvent::WIRE_SIZE)?;
+            let width = DiagnosticEvent::WIRE_SIZE + if version == V2 { PAYLOAD_SIZE } else { 0 };
+            let count = reader.count(width)?;
             let mut events = Vec::<DiagnosticEvent>::new();
             events.try_reserve_exact(count).map_err(|_| AllocationFailed)?;
+            let mut payloads = Vec::new();
+            payloads.try_reserve_exact(count).map_err(|_| AllocationFailed)?;
             for _ in 0..count {
                 let raw = reader.take::<{ DiagnosticEvent::WIRE_SIZE }>()?;
                 let event = DiagnosticEvent::from_bytes(&raw).map_err(Event)?;
@@ -132,6 +157,7 @@ impl JournalSnapshot {
                     return Err(InvalidEventOrder);
                 }
                 events.push(event);
+                payloads.push(if version == V2 { [reader.word()?, reader.word()?, reader.word()?] } else { [0; 3] });
             }
             threads.push(ThreadSnapshot {
                 thread: ThreadInfo { id, os_tid: (flags & 4 != 0).then_some(tid) },
@@ -139,6 +165,7 @@ impl JournalSnapshot {
                 incomplete_at_freeze: flags & 2 != 0,
                 dropped_full,
                 events,
+                payloads,
             });
         }
         if !reader.0.is_empty() {
@@ -150,6 +177,7 @@ impl JournalSnapshot {
             reclaimed_full_drops,
             reclaimed_incomplete,
             rejected_registrations,
+            unregistered_events,
             threads,
         })
     }

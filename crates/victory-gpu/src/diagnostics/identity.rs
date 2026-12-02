@@ -41,7 +41,7 @@ macro_rules! identity {
 
 identity!(
     ResourceId, CommandListId, QueueId, DescriptorHeapId, FenceId, ThreadInstanceId,
-    EventId, AllocationGeneration, RecordingGeneration,
+    EventId, ExecuteBatchId, AllocationGeneration, RecordingGeneration,
 );
 
 macro_rules! object_ids {
@@ -57,7 +57,7 @@ macro_rules! object_ids {
     };
 }
 
-object_ids!(QueueId, DescriptorHeapId, FenceId, ThreadInstanceId);
+object_ids!(QueueId, DescriptorHeapId, FenceId, ThreadInstanceId, ExecuteBatchId);
 
 impl EventId {
     pub(super) fn allocate() -> Option<Self> {

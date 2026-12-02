@@ -38,7 +38,30 @@ pub(crate) fn texture_state(state: u32) -> u32 {
 /// ring of host descriptors is enough.
 const RTV_RING: u32 = 1024;
 
+#[cfg(feature = "diagnostics")]
+use crate::diagnostics::{Observation, WaitOutcome, direct_host};
+
+#[derive(Clone, Copy, Default)]
+struct DirectBatch {
+    #[cfg(feature = "diagnostics")]
+    id: Option<crate::diagnostics::ExecuteBatchId>,
+    #[cfg(feature = "diagnostics")]
+    returned: Option<crate::diagnostics::EventId>,
+}
+
+#[repr(u64)]
+#[derive(Clone, Copy)]
+enum DirectSource {
+    Sync = 1, SyncCompare, Late, LateCompare, Sender, SenderCompare,
+    RelayFetch, CardBack, Combined, Defrag, UploadCheck, CardSync,
+}
+
 pub(crate) struct Host {
+    // Keep trace leases before the COM owners so lookup retires first.
+    #[cfg(feature = "diagnostics")]
+    direct_queue: direct_host::QueueTrace,
+    #[cfg(feature = "diagnostics")]
+    _direct_fence: direct_host::FenceTrace,
     pub(crate) device: ID3D12Device,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
@@ -1505,6 +1528,8 @@ fn stood(since: std::time::Instant) {
 
 /// What [`CARD_CLOCK_US`] is measured with.
 struct CardClock {
+    #[cfg(feature = "diagnostics")]
+    _direct_fence: direct_host::FenceTrace,
     fence: ID3D12Fence,
     /// Signals sent so far; and, while the card has reached the last of
     /// them, since when and what [`worked`] said then.
@@ -1535,11 +1560,14 @@ fn card_clock_watch(clock: &'static CardClock) {
         };
         // SAFETY: the clock's fence and this thread's event.
         seen = target;
-        if unsafe {
-            clock.fence.SetEventOnCompletion(target, event).is_err()
-                || WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0
-                || !(target..u64::MAX).contains(&clock.fence.GetCompletedValue())
-        } {
+        if !matches!(unsafe { set_direct_event_and_wait(&clock.fence, target, event) }, Ok(WAIT_OBJECT_0)) {
+            continue;
+        }
+        // SAFETY: the clock's existing query after a successful wait.
+        let completed = unsafe { clock.fence.GetCompletedValue() };
+        #[cfg(feature = "diagnostics")]
+        direct_host::observe(&clock.fence, completed, Observation::Clock, None);
+        if !(target..u64::MAX).contains(&completed) {
             continue;
         }
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1633,6 +1661,11 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             text.push_str(&format!("; device removed: {e}"));
+            #[cfg(feature = "diagnostics")]
+            {
+                host.direct_queue.removed(e.code().0 as u32);
+                direct_host::persist_removed();
+            }
             log_removal_context();
         }
         // RUN81：**先**取完整摘要（`log_messages()` 会清空队列，必须在前）。
@@ -2041,6 +2074,10 @@ fn create() -> anyhow::Result<Host> {
         crate::upload::reserve_early();
         say_separation_switches();
         Ok(Host {
+            #[cfg(feature = "diagnostics")]
+            direct_queue: direct_host::QueueTrace::main(),
+            #[cfg(feature = "diagnostics")]
+            _direct_fence: direct_host::FenceTrace::new(&fence),
             device,
             queue,
             fence,
@@ -2465,6 +2502,8 @@ const BATCHES: u32 = 8;
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
+    #[cfg(feature = "diagnostics")]
+    _direct_trace: direct_host::ListTrace,
     /// Its command allocator and when it was made ([`now_ms`]): with
     /// [`allocator_trim`] a reset now and then takes a new one, and the old
     /// one, which keeps the most memory its list ever recorded into it, goes.
@@ -2579,7 +2618,12 @@ pub(crate) struct HostList {
 }
 
 /// A list's prelude: an allocator and a closed list.
-type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+struct Prelude {
+    #[cfg(feature = "diagnostics")]
+    _direct_trace: Option<direct_host::ListTrace>,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+}
 
 /// Preludes no list holds. Each host list kept its own from its first
 /// submission that needed one until the list went: 1,140 alive in a
@@ -6892,18 +6936,88 @@ fn fence_short(context: &str, completed: u64, target: u64) -> String {
 /// # Safety
 ///
 /// `event` is the calling thread's own, never closed while it waits.
+#[inline]
+unsafe fn reset_direct_list(list: &ID3D12GraphicsCommandList, allocator: &ID3D12CommandAllocator) -> windows::core::Result<()> {
+    #[cfg(feature = "diagnostics")]
+    let begin = direct_host::reset_begin(list);
+    // SAFETY: the caller guarantees the same list and allocator are ready for Reset.
+    let result = unsafe { list.Reset(allocator, None) };
+    #[cfg(feature = "diagnostics")]
+    direct_host::reset_end(list, begin, &result);
+    result
+}
+
+#[inline]
+unsafe fn close_direct_list(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
+    // SAFETY: the caller owns the original list.
+    let result = unsafe { list.Close() };
+    #[cfg(feature = "diagnostics")]
+    direct_host::closed(list, &result);
+    result
+}
+
+#[cfg(feature = "diagnostics")]
+fn direct_wait_status(status: windows::Win32::Foundation::WAIT_EVENT) -> WaitOutcome {
+    use windows::Win32::Foundation::WAIT_TIMEOUT;
+    match status {
+        WAIT_OBJECT_0 => WaitOutcome::Reached,
+        WAIT_TIMEOUT => WaitOutcome::Timeout,
+        _ => WaitOutcome::Failed,
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn direct_wait_completion(completed: u64, target: u64) -> WaitOutcome {
+    if completed == u64::MAX { WaitOutcome::Removed }
+    else if completed < target { WaitOutcome::Short }
+    else { WaitOutcome::Reached }
+}
+
+/// Existing probe waits that use the Win32 result as their only completion
+/// evidence and do not query GetCompletedValue again.
+#[inline]
+unsafe fn set_direct_event_and_wait(fence: &ID3D12Fence, target: u64, event: HANDLE) -> windows::core::Result<windows::Win32::Foundation::WAIT_EVENT> {
+    #[cfg(feature = "diagnostics")]
+    let begin = direct_host::wait_begin(fence, target);
+    // SAFETY: the probe owns both objects and uses its original event.
+    let armed = unsafe { fence.SetEventOnCompletion(target, event) };
+    #[cfg(feature = "diagnostics")]
+    if let Err(e) = &armed {
+        direct_host::wait_end(fence, target, begin, WaitOutcome::Failed, e.code().0 as u32);
+    }
+    armed?;
+    // SAFETY: the caller's wait keeps the registered event alive.
+    let status = unsafe { WaitForSingleObject(event, INFINITE) };
+    #[cfg(feature = "diagnostics")]
+    direct_host::wait_end(fence, target, begin,
+        if status == WAIT_OBJECT_0 { WaitOutcome::EventSignalled } else { direct_wait_status(status) },
+        status.0);
+    Ok(status)
+}
+
 unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, context: &str) {
+    #[cfg(feature = "diagnostics")]
+    let begun = direct_host::wait_begin(fence, target);
     // SAFETY: the caller's fence and event, alive for the whole wait.
     if let Err(e) = unsafe { fence.SetEventOnCompletion(target, event) } {
+        #[cfg(feature = "diagnostics")]
+        direct_host::wait_end(fence, target, begun, WaitOutcome::Failed, e.code().0 as u32);
         fail(format_args!(
             "{context}: SetEventOnCompletion({target}) failed: {e}"
         ));
     }
     let status = unsafe { WaitForSingleObject(event, INFINITE) };
     if status != WAIT_OBJECT_0 {
+        #[cfg(feature = "diagnostics")]
+        direct_host::wait_end(fence, target, begun, direct_wait_status(status), status.0);
         fail(format_args!("{context}: fence wait failed: {status:?}"));
     }
     let completed = unsafe { fence.GetCompletedValue() };
+    #[cfg(feature = "diagnostics")]
+    {
+        direct_host::observe(fence, completed, Observation::AfterWait, begun);
+        direct_host::wait_end(fence, target, begun, direct_wait_completion(completed, target), status.0);
+    }
     if !fence_reached(completed, target) {
         fail(format_args!("{}", fence_short(context, completed, target)));
     }
@@ -7241,6 +7355,8 @@ fn sender_wait(done: impl Fn(&Line) -> bool) {
 /// ([`relay`]): a list, a fence and an event of its own (the host's are
 /// behind the submission lock), and the memory the pieces come down to.
 struct RelayFetch {
+    #[cfg(feature = "diagnostics")]
+    _direct_fence: Option<direct_host::FenceTrace>,
     list: Prelude,
     /// With [`relay_copy`]: the card's copy queue, which `list` is for.
     queue: Option<ID3D12CommandQueue>,
@@ -7299,6 +7415,8 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
+                #[cfg(feature = "diagnostics")]
+                direct_host::observe(&host.fence, completed, Observation::RelayPoll, None);
                 if completed == u64::MAX {
                     break Err(u64::MAX);
                 }
@@ -8090,8 +8208,14 @@ impl Host {
                 let list: ID3D12GraphicsCommandList =
                     self.device
                         .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-                list.Close()?;
-                Ok((allocator, list))
+                let prelude = Prelude {
+                    #[cfg(feature = "diagnostics")]
+                    _direct_trace: Some(direct_host::ListTrace::new(&list)),
+                    allocator,
+                    list,
+                };
+                close_direct_list(&prelude.list)?;
+                Ok(prelude)
             })()
         };
         LISTS[1].fetch_add(1, Ordering::Relaxed);
@@ -8119,6 +8243,8 @@ impl Host {
                 &allocator,
                 None,
             )?;
+            #[cfg(feature = "diagnostics")]
+            let direct_trace = direct_host::ListTrace::new(&list);
             let prelude = Mutex::new(None);
             if !lazy_prelude() {
                 *prelude.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude().map(|p| (p, now_ms()));
@@ -8150,6 +8276,8 @@ impl Host {
             let meter = crate::cardmeter::begin(&list, crate::cardmeter::Kind::Lists).raw();
             LISTS_ALIVE.fetch_add(1, Ordering::Relaxed);
             Ok(HostList {
+                #[cfg(feature = "diagnostics")]
+                _direct_trace: direct_trace,
                 allocator: Mutex::new((allocator, now_ms())),
                 list7: list.cast::<ID3D12GraphicsCommandList7>().ok(),
                 list,
@@ -8202,6 +8330,8 @@ impl Host {
                 // SAFETY: a plain fence on our device.
                 let fence = unsafe { self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
                 Some(CardClock {
+                    #[cfg(feature = "diagnostics")]
+                    _direct_fence: direct_host::FenceTrace::new(&fence),
                     fence,
                     state: Mutex::new((0, None)),
                     sent: std::sync::Condvar::new(),
@@ -8229,7 +8359,7 @@ impl Host {
         state.0 += 1;
         let target = state.0;
         // SAFETY: our queue and the clock's fence.
-        let _ = unsafe { self.queue.Signal(&clock.fence, target) };
+        let _ = unsafe { self.signal_direct(&clock.fence, target, DirectBatch::default()) };
         if let Some((since, worked_then)) = state.1.take() {
             gaps::change(gaps::Change::Empty(false));
             crate::timeline::point("queue empty interval ends", target);
@@ -8488,14 +8618,14 @@ impl Host {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
             let _recording = crate::timeline::span("copies in the card's memory: the list");
-            let (allocator, list) = &sync;
+            let Prelude { allocator, list, .. } = &sync;
             // SAFETY: the list's last run finished (it ran ahead of a
             // submission that was waited for, and came back after that);
             // live buffers, and the ranges lie in them.
             let recorded = unsafe {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
-                    list.Reset(allocator, None)?;
+                    reset_direct_list(list, allocator)?;
                     let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Sync);
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
@@ -8638,12 +8768,12 @@ impl Host {
                         }
                     }
                     crate::cardmeter::end(list, timed);
-                    list.Close()?;
+                    close_direct_list(list)?;
                     if let Some(own) = &own {
                         own.copied();
                     }
                     before_send(&self.queue);
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    self.execute_direct(&[Some(list.cast()?)], DirectSource::CardSync);
                     Ok(())
                 })()
             };
@@ -8774,14 +8904,14 @@ impl Host {
             let Some(check) = cached_check.or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
-            let (allocator, list) = &check;
+            let Prelude { allocator, list, .. } = &check;
             // SAFETY: the list's last run finished (its submission was
             // waited for, and it came back after that); live buffers; the
             // compare's own root signature.
             let recorded = unsafe {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
-                    list.Reset(allocator, None)?;
+                    reset_direct_list(list, allocator)?;
                     let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Check);
                     // What the submission's shaders wrote to the compared copies,
                     // plus the compare's hash and result buffers, first.
@@ -8916,7 +9046,7 @@ impl Host {
                         }
                     }
                     crate::cardmeter::end(list, timed);
-                    list.Close()?;
+                    close_direct_list(list)?;
                     list.cast()
                 })()
             };
@@ -9023,7 +9153,11 @@ impl Host {
                             Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
                             ..Default::default()
                         })?;
-                        Ok(((allocator, list), queue))
+                        Ok((Prelude {
+                            #[cfg(feature = "diagnostics")]
+                            _direct_trace: None,
+                            allocator, list,
+                        }, queue))
                     })()
                 };
                 made.inspect_err(|e| {
@@ -9038,7 +9172,12 @@ impl Host {
     fn make_relay_fetch(&self) -> Option<RelayFetch> {
         let copying = if relay_copy() { self.relay_copying() } else { None };
         let (list, queue) = match copying {
-            Some((list, queue)) => (list.clone(), Some(queue.clone())),
+            Some((list, queue)) => (Prelude {
+                #[cfg(feature = "diagnostics")]
+                _direct_trace: None,
+                allocator: list.allocator.clone(),
+                list: list.list.clone(),
+            }, Some(queue.clone())),
             None => (self.make_prelude()?, None),
         };
         // SAFETY: plain objects of our own.
@@ -9046,6 +9185,8 @@ impl Host {
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
             let event = CreateEventW(None, false, false, None).ok()?;
             Some(RelayFetch {
+                #[cfg(feature = "diagnostics")]
+                _direct_fence: queue.is_none().then(|| direct_host::FenceTrace::new(&fence)),
                 list,
                 queue,
                 fence,
@@ -9372,7 +9513,7 @@ impl Host {
             return;
         };
         f.sent += 1;
-        let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
+        let (allocator, list, fence, event, sent) = (f.list.allocator.clone(), f.list.list.clone(), f.fence.clone(), f.event, f.sent);
         let copy_queue = f.queue.clone();
         let waiting = std::time::Instant::now();
         // The flights the fetch runs behind: those in the line by now have
@@ -9395,11 +9536,11 @@ impl Host {
         let ran = unsafe {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
-                list.Reset(&allocator, None)?;
+                reset_direct_list(&list, &allocator)?;
                 for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
                     list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
                 }
-                list.Close()?;
+                close_direct_list(&list)?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
                 let _fetching = crate::timeline::span("landing: fetching pieces");
                 if let Some(queue) = &copy_queue {
@@ -9416,11 +9557,11 @@ impl Host {
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
                 before_send(&self.queue);
-                self.queue.ExecuteCommandLists(&lists);
+                let batch = self.execute_direct(&lists, DirectSource::RelayFetch);
                 let after = *order;
                 drop(order);
                 self.card_sent();
-                self.queue.Signal(&fence, sent)?;
+                self.signal_direct(&fence, sent, batch)?;
                 meanwhile();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
@@ -9773,22 +9914,22 @@ impl Host {
                 return;
             };
             let waiting = std::time::Instant::now();
-            let (allocator, list) = &work.fetch;
+            let Prelude { allocator, list, .. } = &work.fetch;
             // SAFETY: the list's last run was waited for; live buffers; the
             // fence and event are ours, under the submission lock.
             let ran = unsafe {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
-                    list.Reset(allocator, None)?;
+                    reset_direct_list(list, allocator)?;
                     for &(i, lo, hi, at) in &pieces {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
-                    list.Close()?;
+                    close_direct_list(list)?;
                     before_send(&self.queue);
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    let batch = self.execute_direct(&[Some(list.cast()?)], DirectSource::CardBack);
                     self.card_sent();
                     *submitted += 1;
-                    self.queue.Signal(&self.fence, *submitted)?;
+                    self.signal_direct(&self.fence, *submitted, batch)?;
                     let was_working = working(false);
                     wait_host_fence(&self.fence, *submitted, self.event, "card copy-back");
                     stood(waiting);
@@ -9874,6 +10015,38 @@ impl Host {
         let _ = self.submit(&[list], &[], false, false);
     }
 
+    #[inline]
+    unsafe fn execute_direct(&self, lists: &[Option<ID3D12CommandList>], _source: DirectSource) -> DirectBatch {
+        unsafe { self.execute_direct_after(lists, _source, DirectBatch::default()) }
+    }
+
+    #[inline]
+    unsafe fn execute_direct_after(&self, lists: &[Option<ID3D12CommandList>], _source: DirectSource, _prior: DirectBatch) -> DirectBatch {
+        #[cfg(feature = "diagnostics")]
+        let batch = self.direct_queue.execute_begin(lists, _source as u64, _prior.returned);
+        // SAFETY: the caller supplies exactly the original closed-list slice.
+        unsafe { self.queue.ExecuteCommandLists(lists) };
+        #[cfg(feature = "diagnostics")]
+        let (id, returned) = self.direct_queue.execute_return(batch);
+        DirectBatch {
+            #[cfg(feature = "diagnostics")]
+            id,
+            #[cfg(feature = "diagnostics")]
+            returned,
+        }
+    }
+
+    #[inline]
+    unsafe fn signal_direct(&self, fence: &ID3D12Fence, value: u64, _batch: DirectBatch) -> windows::core::Result<()> {
+        #[cfg(feature = "diagnostics")]
+        let begin = self.direct_queue.signal_begin(fence, value, _batch.id, _batch.returned);
+        // SAFETY: the caller holds the original fence and queue alive.
+        let result = unsafe { self.queue.Signal(fence, value) };
+        #[cfg(feature = "diagnostics")]
+        self.direct_queue.signal_end(fence, value, begin, &result);
+        result
+    }
+
     /// Probe only (`upscaler-check --combined`, `VICTORY_CHECK_SR_ASYNC=1`):
     /// a closed list of raw barriers and SDK calls goes to the direct queue
     /// behind everything sent before it and is not waited for; `fence` is
@@ -9887,11 +10060,11 @@ impl Host {
         wait_sent();
         // SAFETY: a closed list on our queue; the caller keeps it and what it names alive until `value`.
         unsafe {
-            self.queue.ExecuteCommandLists(&[Some(list.list.cast()?)]);
+            let batch = self.execute_direct(&[Some(list.list.cast()?)], DirectSource::Combined);
             // Execution has already been submitted. Returning an error here
             // would let the caller release resources without a completion
             // marker. Use the host's fatal GPU path; do not unwind teardown.
-            if let Err(e) = self.queue.Signal(fence, value) {
+            if let Err(e) = self.signal_direct(fence, value, batch) {
                 fail(format_args!("combined SR: queue Signal({value}) failed after submission: {e}"));
             }
             Ok(())
@@ -10107,13 +10280,14 @@ impl Host {
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
         let signalled = unsafe {
+            let mut batch = DirectBatch::default();
             for (game, compare) in submission_batches(&h.lists, compare_at, cuts) {
-                self.queue.ExecuteCommandLists(game);
+                batch = self.execute_direct_after(game, DirectSource::Sender, batch);
                 if !compare.is_empty() {
-                    self.queue.ExecuteCommandLists(compare);
+                    batch = self.execute_direct_after(compare, DirectSource::SenderCompare, batch);
                 }
             }
-            self.queue.Signal(&self.fence, h.fence)
+            self.signal_direct(&self.fence, h.fence, batch)
         };
         awake::sent(&self.device);
         #[cfg(feature = "diagnostics")]
@@ -10802,6 +10976,7 @@ impl Host {
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut order = None;
+                let mut batch = DirectBatch::default();
                 for (game, compare) in submission_batches(&lists, compare_at, cuts) {
                     before_send(&self.queue);
                     if !compare.is_empty() && relay()
@@ -10811,12 +10986,12 @@ impl Host {
                         // between the last game group and its compare.
                         order = Some(QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
                     }
-                    self.queue.ExecuteCommandLists(game);
+                    batch = self.execute_direct_after(game, DirectSource::Late, batch);
                     if !compare.is_empty() {
-                        self.queue.ExecuteCommandLists(compare);
+                        batch = self.execute_direct_after(compare, DirectSource::LateCompare, batch);
                     }
                 }
-                let signalled = self.queue.Signal(&self.fence, *submitted);
+                let signalled = self.signal_direct(&self.fence, *submitted, batch);
                 drop(order);
                 signalled
             };
@@ -10869,12 +11044,12 @@ impl Host {
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 before_send(&self.queue);
-                self.queue.ExecuteCommandLists(game);
+                let mut batch = self.execute_direct(game, DirectSource::Sync);
                 if !compare.is_empty() {
-                    self.queue.ExecuteCommandLists(compare);
+                    batch = self.execute_direct_after(compare, DirectSource::SyncCompare, batch);
                 }
                 self.card_sent();
-                if let Err(e) = self.queue.Signal(&self.fence, *submitted) {
+                if let Err(e) = self.signal_direct(&self.fence, *submitted, batch) {
                     fail(format_args!("host submission could not be followed by a fence signal ({e})"));
                 }
                 #[cfg(feature = "diagnostics")]
@@ -11517,7 +11692,7 @@ impl HostList {
             }
         }
         // SAFETY: our list.
-        if let Err(e) = unsafe { self.list.Close() } {
+        if let Err(e) = unsafe { close_direct_list(&self.list) } {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -11593,7 +11768,7 @@ impl HostList {
         }
         FRESH_OPEN[2].fetch_add(1, Ordering::Relaxed);
         // SAFETY: our list, open; what went into it goes with the reset.
-        let _ = unsafe { self.list.Close() };
+        let _ = unsafe { close_direct_list(&self.list) };
         false
     }
 
@@ -11748,7 +11923,7 @@ impl HostList {
                 fail(format_args!("{}", reset_error("allocator", &e)));
             }
             // SAFETY: the list is not executing and its allocator is ready.
-            if let Err(e) = unsafe { self.list.Reset(&*allocator, None) } {
+            if let Err(e) = unsafe { reset_direct_list(&self.list, allocator) } {
                 fail(format_args!("{}", reset_error("list", &e)));
             }
         }
@@ -12328,7 +12503,7 @@ impl HostList {
             let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
             *held = kept.or_else(|| host().and_then(|h| h.make_prelude()).map(|p| (p, now_ms())));
         }
-        let Some(((allocator, list), made)) = held.as_mut() else {
+        let Some((Prelude { allocator, list, .. }, made)) = held.as_mut() else {
             fail(format_args!("no host list for a state prelude"));
         };
         // (`VICTORY_ALLOCATOR_TRIM=1`: an old allocator is taken anew here,
@@ -12340,7 +12515,7 @@ impl HostList {
         // for); the textures are live. A fresh allocator is new and empty.
         let recorded = unsafe {
             (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
-                list.Reset(allocator, None)?;
+                reset_direct_list(list, allocator)?;
                 if !plan.aliasing.is_empty() {
                     crate::barstat::rb(list, &plan.aliasing);
                 }
@@ -12364,7 +12539,7 @@ impl HostList {
                 for staging in &plan.detiles {
                     staging.record_detile(list, plan.submission);
                 }
-                list.Close()
+                close_direct_list(list)
             })
         };
         if let Err(e) = recorded {
@@ -18491,6 +18666,8 @@ impl Host {
         }
         // SAFETY: `self.fence` lives as long as `Host`.
         let completed = unsafe { self.fence.GetCompletedValue() };
+        #[cfg(feature = "diagnostics")]
+        direct_host::observe(&self.fence, completed, Observation::FencePoll, None);
         completed != u64::MAX && completed >= value
     }
 
@@ -18821,21 +18998,27 @@ impl Host {
                 .device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
                 .ok()?;
+            #[cfg(feature = "diagnostics")]
+            let _list_trace = direct_host::ListTrace::new(&list);
             crate::barstat::rb(&list, &[transition(
                 &counter.gpu,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             list.CopyBufferRegion(&counter.readback, 0, &counter.gpu, 0, 16);
-            list.Close().ok()?;
-            self.queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
+            close_direct_list(&list).ok()?;
+            let batch = self.execute_direct(&[Some(list.cast().ok()?)], DirectSource::Defrag);
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
-            self.queue.Signal(&fence, 1).ok()?;
+            #[cfg(feature = "diagnostics")]
+            let _fence_trace = direct_host::FenceTrace::new(&fence);
+            self.signal_direct(&fence, 1, batch).ok()?;
             drop(submitted);
-            if fence.GetCompletedValue() < 1 {
+            let completed = fence.GetCompletedValue();
+            #[cfg(feature = "diagnostics")]
+            direct_host::observe(&fence, completed, Observation::Probe, None);
+            if completed < 1 {
                 let event = CreateEventW(None, false, false, None).ok()?;
-                fence.SetEventOnCompletion(1, event).ok()?;
-                WaitForSingleObject(event, INFINITE);
+                set_direct_event_and_wait(&fence, 1, event).ok()?;
             }
             let mut data = std::ptr::null_mut();
             counter.readback.Map(0, None, Some(&mut data)).ok()?;
