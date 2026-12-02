@@ -4,6 +4,8 @@
 mod clock;
 mod event;
 mod identity;
+mod journal;
+mod snapshot;
 
 pub use clock::{ClockSource, TimeUnit, Timestamp};
 pub use event::{DiagnosticEvent, EventDecodeError, EventKind, EventObject};
@@ -12,6 +14,9 @@ pub use identity::{
     EventId, FenceId, QueueId, RecordingGeneration, ResourceAllocation, ResourceId, ResourceIdentity,
     ThreadInstanceId,
 };
+
+pub use journal::{Journal, JournalConfigError, Producer, PublishError, RegisterError};
+pub use snapshot::{JournalSnapshot, SnapshotDecodeError, ThreadInfo, ThreadSnapshot};
 
 #[cfg(test)]
 mod tests;
