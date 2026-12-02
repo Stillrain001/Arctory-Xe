@@ -13,6 +13,7 @@ use super::*;
 const MOST: usize = 1024;
 
 struct Stamps {
+    _traces: Vec<direct_host::ListTrace>,
     /// The first half the lists that go ahead, then those that go behind.
     lists: Vec<ID3D12CommandList>,
     /// The mapping of what they write, a tick count each.
@@ -128,17 +129,23 @@ impl Host {
             let heap = heap.ok_or_else(windows::core::Error::empty)?;
             let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
             let mut lists = Vec::with_capacity(2 * MOST);
+            let mut traces = self.direct_queue.enabled().then(|| Vec::with_capacity(2 * MOST));
             for at in 0..2 * MOST as u32 {
                 let list: ID3D12GraphicsCommandList =
                     self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                let trace = traces.is_some().then(|| direct_host::ListTrace::new(&list));
                 list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, at);
                 list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, at, 1, &buffer, u64::from(at) * 8);
-                list.Close()?;
+                close_direct_list(&list)?;
                 lists.push(list.cast()?);
+                if let (Some(traces), Some(trace)) = (&mut traces, trace) {
+                    traces.push(trace);
+                }
             }
             let (mut card, mut pc) = (0, 0);
             self.queue.GetClockCalibration(&mut card, &mut pc)?;
             Ok(Stamps {
+                _traces: traces.unwrap_or_default(),
                 lists,
                 back: back as usize,
                 _kept: (allocator, heap, buffer),

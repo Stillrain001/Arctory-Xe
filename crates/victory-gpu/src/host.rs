@@ -6958,20 +6958,24 @@ fn fence_short(context: &str, completed: u64, target: u64) -> String {
 #[inline]
 unsafe fn reset_direct_list(list: &ID3D12GraphicsCommandList, allocator: &ID3D12CommandAllocator) -> windows::core::Result<()> {
     #[cfg(feature = "diagnostics")]
-    let begin = direct_host::reset_begin(list);
+    let change = direct_host::list_change(list);
+    #[cfg(feature = "diagnostics")]
+    let begin = change.as_ref().and_then(direct_host::ListChange::reset_begin);
     // SAFETY: the caller guarantees the same list and allocator are ready for Reset.
     let result = unsafe { list.Reset(allocator, None) };
     #[cfg(feature = "diagnostics")]
-    direct_host::reset_end(list, begin, &result);
+    if let Some(change) = change { change.reset_end(begin, &result); }
     result
 }
 
 #[inline]
 unsafe fn close_direct_list(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
+    #[cfg(feature = "diagnostics")]
+    let change = direct_host::list_change(list);
     // SAFETY: the caller owns the original list.
     let result = unsafe { list.Close() };
     #[cfg(feature = "diagnostics")]
-    direct_host::closed(list, &result);
+    if let Some(change) = change { change.closed(&result); }
     result
 }
 
@@ -10046,7 +10050,7 @@ impl Host {
         // SAFETY: the caller supplies exactly the original closed-list slice.
         unsafe { self.queue.ExecuteCommandLists(lists) };
         #[cfg(feature = "diagnostics")]
-        let (id, returned) = self.direct_queue.execute_return(batch);
+        let (id, returned) = self.direct_queue.execute_return(batch, lists);
         DirectBatch {
             #[cfg(feature = "diagnostics")]
             id,

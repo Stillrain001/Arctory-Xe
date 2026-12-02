@@ -8,6 +8,8 @@ mod journal;
 mod direct;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) mod direct_host;
+#[cfg(any(test, windows))]
+mod recording;
 mod snapshot;
 
 pub use clock::{ClockSource, TimeUnit, Timestamp};
@@ -21,7 +23,7 @@ pub use identity::{
 pub use journal::{Journal, JournalConfigError, Producer, PublishError, RegisterError, RollingStats};
 pub use snapshot::{JournalSnapshot, SnapshotDecodeError, ThreadInfo, ThreadSnapshot};
 
-pub use direct::{Batch, BatchMember, DirectTimeline, DirectKind, Observation, SignalEvidence, WaitOutcome};
+pub use direct::{Batch, BatchMember, DirectTimeline, DirectKind, MemberEvidence, Observation, RecordingHistory, SignalEvidence, WaitOutcome};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use direct_host::{direct_device_removed_hresult, direct_rolling_stats, drain_direct_queue, snapshot_direct_queue, freeze_direct_queue};
 

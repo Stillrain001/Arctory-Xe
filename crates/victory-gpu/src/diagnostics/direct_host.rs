@@ -13,6 +13,8 @@ use super::{
     RecordingGeneration, WaitOutcome,
 };
 
+use super::recording::{RecordingState, Transition, observe_bound};
+
 const LANES: u32 = 64;
 const SLOTS: u32 = 4096;
 const PROBES: usize = 16;
@@ -99,11 +101,12 @@ struct Slot {
     key: AtomicUsize,
     id: AtomicU64,
     value: AtomicU64,
+    recording: RecordingState,
 }
 
 impl Slot {
     const fn empty() -> Self {
-        Self { key: AtomicUsize::new(0), id: AtomicU64::new(0), value: AtomicU64::new(0) }
+        Self { key: AtomicUsize::new(0), id: AtomicU64::new(0), value: AtomicU64::new(0), recording: RecordingState::empty() }
     }
 }
 
@@ -125,9 +128,10 @@ impl<const N: usize> Table<N> {
             // Live objects have one owner. Reserve the cell before setting
             // its fields; release publishes them together via the key.
             if slot.key.compare_exchange(0, 1, Relaxed, Relaxed).is_ok() {
-                slot.id.store(id, Relaxed);
+                slot.id.store(id, SeqCst);
                 slot.value.store(value, Relaxed);
-                slot.key.store(key, Release);
+                slot.recording.initialize(value);
+                slot.key.store(key, SeqCst);
                 return Some(Lease(slot));
             }
         }
@@ -145,7 +149,7 @@ struct Lease(&'static Slot);
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.0.key.store(0, Release);
+        self.0.key.store(0, SeqCst);
     }
 }
 
@@ -177,33 +181,50 @@ impl ListTrace {
     }
 }
 
-pub(crate) fn reset_begin(list: &ID3D12GraphicsCommandList) -> Option<EventId> {
+pub(crate) struct ListChange {
+    slot: &'static Slot,
+    transition: Transition,
+}
+
+pub(crate) fn list_change(list: &ID3D12GraphicsCommandList) -> Option<ListChange> {
     journal()?;
     let slot = LISTS.find(list.as_raw() as usize)?;
-    publish(DirectKind::ResetBegin, list_object(slot, slot.value.load(Relaxed)), None, [0; 3])
+    // Reset/Close callers hold the owning HostList or Prelude for the
+    // duration of the API. The lease cannot be reused until that owner drops.
+    let transition = slot.recording.begin()?;
+    Some(ListChange { slot, transition })
 }
 
-pub(crate) fn reset_end(list: &ID3D12GraphicsCommandList, begin: Option<EventId>, result: &WindowsResult<()>) {
-    if journal().is_none() { return; }
-    let Some(slot) = LISTS.find(list.as_raw() as usize) else { return };
-    let old = slot.value.load(Relaxed);
-    let (value, advanced) = super::direct::reset_state(old, result.is_ok());
-    slot.value.store(value, Relaxed);
-    publish(DirectKind::ResetEnd, list_object(slot, value), begin, [status(result), u64::from(advanced), 0]);
-}
+impl ListChange {
+    pub(crate) fn reset_begin(&self) -> Option<EventId> {
+        publish(DirectKind::ResetBegin, list_object(self.slot, self.transition.old), None, [0; 3])
+    }
 
-pub(crate) fn closed(list: &ID3D12GraphicsCommandList, result: &WindowsResult<()>) {
-    if journal().is_none() { return; }
-    let Some(slot) = LISTS.find(list.as_raw() as usize) else { return };
-    let value = super::direct::close_state(slot.value.load(Relaxed), result.is_ok());
-    slot.value.store(value, Relaxed);
-    publish(DirectKind::Closed, list_object(slot, value), None, [status(result), 0, 0]);
+    pub(crate) fn reset_end(self, begin: Option<EventId>, result: &WindowsResult<()>) {
+        let (value, advanced) = super::direct::reset_state(self.transition.old, result.is_ok());
+        let marker = publish(DirectKind::ResetEnd, list_object(self.slot, value), begin, [status(result), u64::from(advanced), 0]);
+        if result.is_ok() && !advanced {
+            self.slot.recording.invalidate();
+        } else {
+            // A failed native Reset leaves the diagnostic generation
+            // unchanged, but proves no new usable lifecycle boundary.
+            self.slot.recording.finish(self.transition, value, marker.filter(|_| advanced));
+        }
+    }
+
+    pub(crate) fn closed(self, result: &WindowsResult<()>) {
+        let value = super::direct::close_state(self.transition.old, result.is_ok());
+        let marker = publish(DirectKind::Closed, list_object(self.slot, value), None, [status(result), 0, 0]);
+        self.slot.recording.finish(self.transition, value, marker);
+    }
 }
 
 impl Drop for ListTrace {
     fn drop(&mut self) {
         if let Some(Lease(slot)) = &self.0 {
-            let object = list_object(slot, slot.value.load(Relaxed));
+            let object = CommandListId::from_raw(slot.id.load(Relaxed))
+                .and_then(|id| slot.recording.observe(id))
+                .map(|sample| EventObject::CommandList(sample.recording));
             // Unpublish the live lookup before the host drops its COM field.
             self.0 = None;
             publish(DirectKind::CommandListReleased, object, None, [0; 3]);
@@ -246,9 +267,25 @@ fn status(result: &WindowsResult<()>) -> u64 {
     result.as_ref().err().map_or(0, |e| u64::from(e.code().0 as u32))
 }
 
+fn record_members(kind: DirectKind, batch: ExecuteBatchId, lists: &[Option<ID3D12CommandList>]) {
+    for (index, list) in lists.iter().enumerate() {
+        let sample = list.as_ref().and_then(|list| {
+            let key = list.as_raw() as usize;
+            let slot = LISTS.find(key)?;
+            observe_bound(&slot.recording, &slot.key, &slot.id, key)
+        });
+        publish(kind, sample.map(|s| EventObject::CommandList(s.recording)),
+            sample.and_then(|s| s.lifecycle), [batch.get(), index as u64, sample.map_or(0, |s| s.state)]);
+    }
+}
+
 pub(crate) struct QueueTrace(Option<QueueId>);
 
 impl QueueTrace {
+    pub(crate) fn enabled(&self) -> bool {
+        self.0.is_some()
+    }
+
     pub(crate) fn main() -> Self {
         // opt-in and allocation happen once, at Host creation
         let journal = JOURNAL.get_or_init(|| {
@@ -275,22 +312,18 @@ impl QueueTrace {
     ) -> Option<(ExecuteBatchId, Option<EventId>)> {
         let queue = self.0?;
         let batch = ExecuteBatchId::allocate()?;
-        for (i, list) in lists.iter().enumerate() {
-            let slot = list.as_ref().and_then(|l| LISTS.find(l.as_raw() as usize));
-            let state = slot.map_or(0, |s| s.value.load(Relaxed));
-            publish(DirectKind::ExecuteMember, slot.and_then(|s| list_object(s, state)), None,
-                [batch.get(), i as u64, state & 3]);
-        }
+        record_members(DirectKind::ExecuteMember, batch, lists);
         let begin = publish(DirectKind::ExecuteBegin, Some(EventObject::Queue(queue)), prior,
             [batch.get(), lists.len() as u64, source]);
         Some((batch, begin))
     }
 
     pub(crate) fn execute_return(
-        &self, batch: Option<(ExecuteBatchId, Option<EventId>)>,
+        &self, batch: Option<(ExecuteBatchId, Option<EventId>)>, lists: &[Option<ID3D12CommandList>],
     ) -> (Option<ExecuteBatchId>, Option<EventId>) {
         let Some((batch, begin)) = batch else { return (None, None) };
-        let returned = publish(DirectKind::ExecuteReturn, self.0.map(EventObject::Queue), begin, [batch.get(), 0, 0]);
+        let returned = publish(DirectKind::ExecuteReturn, self.0.map(EventObject::Queue), begin, [batch.get(), super::direct::VERIFIED_MEMBERS, 0]);
+        record_members(DirectKind::ExecuteMemberEnd, batch, lists);
         (Some(batch), returned)
     }
 

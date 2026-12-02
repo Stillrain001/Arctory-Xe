@@ -29,7 +29,7 @@ kinds! {
     ExecuteBegin = 0x108, ExecuteMember = 0x109, ExecuteReturn = 0x10a,
     SignalBegin = 0x10b, SignalEnd = 0x10c,
     WaitBegin = 0x10d, WaitEnd = 0x10e, Completion = 0x10f,
-    DeviceRemoved = 0x110,
+    DeviceRemoved = 0x110, ExecuteMemberEnd = 0x111,
 }
 
 /// Values for WaitEnd word 1. Word 2 carries the original HRESULT or Win32 status.
@@ -72,12 +72,24 @@ impl Producer {
     }
 }
 
+pub(super) const VERIFIED_MEMBERS: u64 = 1;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemberEvidence {
+    /// A P0-B snapshot observed the list only before Execute.
+    Legacy,
+    /// The same closed recording and lifecycle marker bracketed the call.
+    Verified,
+    Unknown,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BatchMember {
     pub index: u64,
     pub recording: Option<CommandListRecording>,
     /// Status at submission: 0 unknown, 1 open, 2 closed, 3 close failed.
     pub state: u64,
+    pub evidence: MemberEvidence,
 }
 
 #[derive(Debug)]
@@ -111,6 +123,46 @@ pub enum SignalEvidence {
     Observed { fence: super::FenceId, target: u64, completed: u64, event: EventId },
 }
 
+/// The records available in this snapshot for one generation. A rolling
+/// snapshot can start after Create or Reset, and therefore omit that evidence.
+#[derive(Debug, Default)]
+pub struct RecordingHistory<'a> {
+    pub lifecycle: Vec<(&'a DiagnosticEvent, [u64; 3])>,
+    pub verified_submissions: Vec<(ExecuteBatchId, u64)>,
+}
+
+#[derive(Default)]
+struct MemberObservations {
+    before: BTreeMap<u64, DiagnosticEvent>,
+    after: BTreeMap<u64, (DiagnosticEvent, u64)>,
+    version: Option<u64>,
+}
+
+impl MemberObservations {
+    fn reconcile(&self, batch: &mut Batch) {
+        if self.version == Some(0) && self.after.is_empty() {
+            return; // P0-B v2 snapshot with only the pre-Execute observation.
+        }
+        batch.malformed |= self.after.keys().any(|i| !batch.members.contains_key(i));
+        for (index, member) in &mut batch.members {
+            let stable = !batch.malformed && self.version == Some(VERIFIED_MEMBERS)
+                && match (batch.begin, batch.returned, self.before.get(index), self.after.get(index)) {
+                    (Some(begin), Some(returned), Some(before), Some((after, state))) =>
+                        before.thread == begin.thread && returned.thread == begin.thread && after.thread == begin.thread
+                        && before.id() < begin.id() && returned.id() < after.id()
+                        && before.object == after.object && member.recording.is_some()
+                        && before.related.is_some() && before.related == after.related
+                        && member.state == 2 && *state == 2,
+                    _ => false,
+                };
+            member.evidence = if stable { MemberEvidence::Verified } else { MemberEvidence::Unknown };
+            if !stable {
+                member.recording = None;
+            }
+        }
+    }
+}
+
 pub struct DirectTimeline<'a> {
     pub snapshot: &'a JournalSnapshot,
     pub batches: BTreeMap<ExecuteBatchId, Batch>,
@@ -123,6 +175,7 @@ pub struct DirectTimeline<'a> {
 impl<'a> DirectTimeline<'a> {
     pub fn read(snapshot: &'a JournalSnapshot) -> Self {
         let mut batches = BTreeMap::new();
+        let mut observations: BTreeMap<ExecuteBatchId, MemberObservations> = BTreeMap::new();
         let mut signals = BTreeMap::new();
         let mut returns = BTreeMap::new();
         let mut signal_ends = BTreeMap::new();
@@ -148,7 +201,7 @@ impl<'a> DirectTimeline<'a> {
                     }
                     _ => {}
                 }
-                if !matches!(kind, DirectKind::ExecuteBegin | DirectKind::ExecuteMember | DirectKind::ExecuteReturn) {
+                if !matches!(kind, DirectKind::ExecuteBegin | DirectKind::ExecuteMember | DirectKind::ExecuteReturn | DirectKind::ExecuteMemberEnd) {
                     continue;
                 }
                 let [raw, value, flags] = payload;
@@ -156,10 +209,21 @@ impl<'a> DirectTimeline<'a> {
                 let batch = batches.entry(id).or_insert_with(|| Batch {
                     id, queue: None, begin: None, returned: None, expected: None, members: BTreeMap::new(), malformed: false,
                 });
-                if kind == DirectKind::ExecuteMember {
-                    let recording = match event.object { Some(EventObject::CommandList(list)) => Some(list), _ => None };
-                    batch.malformed |= batch.members.insert(value, BatchMember { index: value, recording, state: flags }).is_some();
-                    continue;
+                let observed = observations.entry(id).or_default();
+                match kind {
+                    DirectKind::ExecuteMember => {
+                        let recording = match event.object { Some(EventObject::CommandList(list)) => Some(list), _ => None };
+                        batch.malformed |= batch.members.insert(value, BatchMember {
+                            index: value, recording, state: flags, evidence: MemberEvidence::Legacy,
+                        }).is_some();
+                        observed.before.insert(value, *event);
+                        continue;
+                    }
+                    DirectKind::ExecuteMemberEnd => {
+                        batch.malformed |= observed.after.insert(value, (*event, flags)).is_some();
+                        continue;
+                    }
+                    _ => {}
                 }
                 let queue = match event.object { Some(EventObject::Queue(queue)) => Some(queue), _ => None };
                 batch.malformed |= queue.is_none() || (batch.queue.is_some() && batch.queue != queue);
@@ -170,6 +234,7 @@ impl<'a> DirectTimeline<'a> {
                 } else {
                     batch.malformed |= batch.returned.replace(*event).is_some();
                     returns.insert(event.id(), id);
+                    observed.version = Some(value);
                 }
             }
         }
@@ -190,7 +255,50 @@ impl<'a> DirectTimeline<'a> {
                 }
             }
         }
+        for (id, observed) in observations {
+            if let Some(batch) = batches.get_mut(&id) {
+                observed.reconcile(batch);
+            }
+        }
         Self { snapshot, batches, signals, returns, signal_ends, latest_samples }
+    }
+
+    /// Return CPU API order only for non-overlapping boundaries on the same
+    /// submitting thread and queue. Cross-thread and GPU execution order
+    /// remain unknown here.
+    pub fn batch_order(&self, a: ExecuteBatchId, b: ExecuteBatchId) -> Option<std::cmp::Ordering> {
+        let (a, b) = (self.batches.get(&a)?, self.batches.get(&b)?);
+        let (ab, ar, bb, br) = (a.begin?, a.returned?, b.begin?, b.returned?);
+        if a.malformed || b.malformed || a.queue.is_none() || a.queue != b.queue || ab.thread != bb.thread {
+            return None;
+        }
+        if ar.id() < bb.id() { Some(std::cmp::Ordering::Less) }
+        else if br.id() < ab.id() { Some(std::cmp::Ordering::Greater) }
+        else { None }
+    }
+
+    /// Lists available lifecycle records and independently verified submits
+    /// of an exact object/generation pair. Batch IDs identify calls, not order.
+    pub fn recording_history(&self, recording: CommandListRecording) -> RecordingHistory<'_> {
+        let mut history = RecordingHistory::default();
+        for row in &self.snapshot.threads {
+            for (i, event) in row.events.iter().enumerate() {
+                if event.object == Some(EventObject::CommandList(recording))
+                    && matches!(DirectKind::decode(event.kind),
+                        Some(DirectKind::CommandListCreated | DirectKind::ResetBegin | DirectKind::ResetEnd |
+                             DirectKind::Closed | DirectKind::CommandListReleased))
+                {
+                    history.lifecycle.push((event, row.payload(i).unwrap_or_default()));
+                }
+            }
+        }
+        for batch in self.batches.values() {
+            history.verified_submissions.extend(batch.members.values().filter_map(|member| {
+                (member.evidence == MemberEvidence::Verified && member.recording == Some(recording))
+                    .then_some((batch.id, member.index))
+            }));
+        }
+        history
     }
 
     /// Known batch-to-signal links. A signal can cover multiple calls; only
@@ -285,3 +393,7 @@ impl<'a> DirectTimeline<'a> {
 #[cfg(test)]
 #[path = "direct_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "recording_tests.rs"]
+mod recording_tests;
