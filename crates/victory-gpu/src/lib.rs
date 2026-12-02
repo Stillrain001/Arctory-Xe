@@ -53,6 +53,8 @@ mod faultbook;
 mod cores;
 pub mod descriptor;
 pub mod device;
+#[cfg(any(test, feature = "diagnostics"))]
+pub mod diagnostics;
 #[cfg(windows)]
 mod draw;
 #[cfg(windows)]
