@@ -1058,6 +1058,10 @@ impl Own {
             if copy.pairs.1 > 0 {
                 if let Some(was) = state {
                     first.push(transition(&shadow.buffer, was, write));
+                    // RUN83：录制后更新资源级状态（跨 list 追踪）。
+                    if let Some(s) = shadow.card_state() {
+                        s.store(write.0 as u32, Ordering::Relaxed);
+                    }
                 }
                 state = Some(write);
             }
@@ -1067,6 +1071,9 @@ impl Own {
                 && (!copy_runs.is_empty() || copy.pairs.1 > 0)
             {
                 last.push(transition(&shadow.buffer, was, read));
+                if let Some(s) = shadow.card_state() {
+                    s.store(read.0 as u32, Ordering::Relaxed);
+                }
             }
         }
         // SAFETY: the caller's; live objects.
