@@ -5796,6 +5796,35 @@ impl Drop for CardRecordScratchGuard {
     }
 }
 
+/// Insert a pair of diagnostic lists around the submission, keeping the cut
+/// indices and the start of the compare (if any) in the same list array.
+#[cfg(any(feature = "diagnostics", test))]
+fn bracket_submission<T>(lists: &mut Vec<T>, firsts: &mut [usize], compare_at: &mut Option<usize>, front: T, back: T) {
+    lists.insert(0, front);
+    lists.push(back);
+    firsts.iter_mut().for_each(|first| *first += 1);
+    if let Some(at) = compare_at {
+        *at += 1;
+    }
+}
+
+/// The second slice belongs to the final game group for fence and timing
+/// purposes, but needs its own ExecuteCommandLists call for buffer decay.
+fn submission_batches<'a, T>(
+    lists: &'a [T],
+    compare_at: Option<usize>,
+    cuts: impl Iterator<Item = usize>,
+) -> impl Iterator<Item = (&'a [T], &'a [T])> {
+    let (games, compare) = lists.split_at(compare_at.unwrap_or(lists.len()));
+    let mut from = 0;
+    cuts.map(Some).chain(std::iter::once(None)).map(move |cut| {
+        let to = cut.unwrap_or(games.len());
+        let group = &games[from..to];
+        from = to;
+        (group, if cut.is_none() { compare } else { &[] })
+    })
+}
+
 /// A published submission ([`split_send`]), for [`sender`].
 struct Handoff {
     /// Its number among the submissions started, and its fence value.
@@ -10046,9 +10075,13 @@ impl Host {
             SEND_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         let card = h.take.take().and_then(|take| self.card_record(take, None, h.flown));
-        if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
+        let compare_at = card.as_ref().and_then(|c| c.check.clone()).map(|check| {
+            let at = h.lists.len();
             h.lists.push(Some(check));
-        }
+            at
+        });
+        #[cfg(feature = "diagnostics")]
+        let mut compare_at = compare_at;
         // The plan goes with its flight before the card can reach it.
         if let Some(card) = card {
             let mut line = line();
@@ -10082,26 +10115,23 @@ impl Host {
         let stamp = stamps::take();
         #[cfg(feature = "diagnostics")]
         if let Some((ahead, behind)) = stamp.and_then(stamps::lists) {
-            h.lists.insert(0, Some(ahead));
-            h.lists.push(Some(behind));
-            h.firsts.iter_mut().for_each(|first| *first += 1);
+            bracket_submission(&mut h.lists, &mut h.firsts, &mut compare_at, Some(ahead), Some(behind));
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         #[cfg(feature = "diagnostics")]
         if let Some([front, behind]) = self.span_lists(h.fence) {
-            h.lists.insert(0, Some(front));
-            h.lists.push(Some(behind));
-            h.firsts.iter_mut().for_each(|first| *first += 1);
+            bracket_submission(&mut h.lists, &mut h.firsts, &mut compare_at, Some(front), Some(behind));
         }
-        let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
+        let cuts = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied());
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
         let signalled = unsafe {
-            let mut from = 0;
-            for to in cuts.into_iter().chain([h.lists.len()]) {
-                self.queue.ExecuteCommandLists(&h.lists[from..to]);
-                from = to;
+            for (game, compare) in submission_batches(&h.lists, compare_at, cuts) {
+                self.queue.ExecuteCommandLists(game);
+                if !compare.is_empty() {
+                    self.queue.ExecuteCommandLists(compare);
+                }
             }
             self.queue.Signal(&self.fence, h.fence)
         };
@@ -10668,7 +10698,7 @@ impl Host {
         next("submit: copies in the card's memory");
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
-        // write follows them in the same submission.
+        // write follows in its own batch under the same completion fence.
         let flown = late && relay();
         // (Published: the thread that sends it waits, for the flights it sent.)
         if flown && !publish && self.card_results_low() {
@@ -10709,9 +10739,11 @@ impl Host {
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
-        if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
+        let compare_at = card.as_ref().and_then(|c| c.check.clone()).map(|check| {
+            let at = lists.len();
             lists.push(Some(check));
-        }
+            at
+        });
         split.part(4);
         if publish {
             // Its fence value now, under the lock: what is sent later, by
@@ -10763,14 +10795,14 @@ impl Host {
         split.part(15);
         let prepared = std::time::Instant::now();
         next("submit: sending");
+        #[cfg(feature = "diagnostics")]
+        let mut compare_at = compare_at;
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
         let stamp = stamps::take();
         #[cfg(feature = "diagnostics")]
         if let Some((ahead, behind)) = stamp.and_then(stamps::lists) {
-            lists.insert(0, Some(ahead));
-            lists.push(Some(behind));
-            firsts.iter_mut().for_each(|first| *first += 1);
+            bracket_submission(&mut lists, &mut firsts, &mut compare_at, Some(ahead), Some(behind));
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
@@ -10778,11 +10810,9 @@ impl Host {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
             if let Some([front, behind]) = self.span_lists(*submitted) {
-                lists.insert(0, Some(front));
-                lists.push(Some(behind));
-                firsts.iter_mut().for_each(|first| *first += 1);
+                bracket_submission(&mut lists, &mut firsts, &mut compare_at, Some(front), Some(behind));
             }
-            let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            let cuts = parts.iter().filter_map(|&n| firsts.get(n).copied());
             // Fills on learned pages, done when the card gets here
             // ([`card_steps::put_off`]).
             if let Some(fills) = own.as_ref().map(|own| own.put_off()).filter(|fills| !fills.is_empty())
@@ -10796,13 +10826,24 @@ impl Host {
             }
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
+                let mut order = None;
+                for (game, compare) in submission_batches(&lists, compare_at, cuts) {
                     before_send(&self.queue);
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
+                    if !compare.is_empty() && relay()
+                        && !(relay_copy() && self.relay_copying.get().is_some_and(Option::is_some))
+                    {
+                        // Keep a relay fetch on DIRECT out of the gap just opened
+                        // between the last game group and its compare.
+                        order = Some(QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+                    }
+                    self.queue.ExecuteCommandLists(game);
+                    if !compare.is_empty() {
+                        self.queue.ExecuteCommandLists(compare);
+                    }
                 }
-                self.queue.Signal(&self.fence, *submitted)
+                let signalled = self.queue.Signal(&self.fence, *submitted);
+                drop(order);
+                signalled
             };
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
@@ -10838,25 +10879,25 @@ impl Host {
         }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
-        let groups: Vec<&[Option<ID3D12CommandList>]> = if self::timing() {
-            firsts
-                .iter()
-                .zip(firsts.iter().skip(1).chain([&lists.len()]))
-                .map(|(&a, &b)| &lists[a..b])
-                .collect()
+        let (cuts, groups) = if self::timing() {
+            // Start at zero so the first group also contains the front marker.
+            (firsts.get(1..).unwrap_or_default(), firsts.len())
         } else {
-            vec![&lists[..]]
+            (&[][..], 1)
         };
         #[cfg(not(feature = "diagnostics"))]
-        let groups = [&lists[..]];
+        let (cuts, groups): (&[usize], usize) = (&[], 1);
         submitting(2, runs.len());
-        for (i, group) in groups.iter().enumerate() {
+        for (i, (game, compare)) in submission_batches(&lists, compare_at, cuts.iter().copied()).take(groups).enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 before_send(&self.queue);
-                self.queue.ExecuteCommandLists(group);
+                self.queue.ExecuteCommandLists(game);
+                if !compare.is_empty() {
+                    self.queue.ExecuteCommandLists(compare);
+                }
                 self.card_sent();
                 if let Err(e) = self.queue.Signal(&self.fence, *submitted) {
                     fail(format_args!("host submission could not be followed by a fence signal ({e})"));
@@ -20548,6 +20589,61 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(spare_trim_to(false, true), 0);
         // Commit critical wins over plenty free: it is the harder state.
         assert_eq!(spare_trim_to(true, true), SPARE_MOST);
+    }
+
+    #[test]
+    fn compare_submission_follows_all_game_groups_and_precedes_tail_markers() {
+        use super::{bracket_submission, submission_batches};
+
+        let mut lists = vec!["card steps", "prelude", "game a", "game b", "game c", "compare"];
+        let mut firsts = [0, 1, 3, 4];
+        let mut compare_at = Some(5);
+        bracket_submission(&mut lists, &mut firsts, &mut compare_at, "stamp start", "stamp end");
+        bracket_submission(&mut lists, &mut firsts, &mut compare_at, "span start", "span end");
+
+        // Joined late submissions count runs (including any inserted card steps).
+        let cuts = [2, 3].into_iter().map(|run| firsts[run]);
+        assert_eq!(
+            submission_batches(&lists, compare_at, cuts).collect::<Vec<_>>(),
+            [
+                (&["span start", "stamp start", "card steps", "prelude", "game a"][..], &[][..]),
+                (&["game b"][..], &[][..]),
+                (&["game c"][..], &["compare", "stamp end", "span end"][..]),
+            ],
+        );
+    }
+
+    #[test]
+    fn compare_submission_keeps_the_sync_wait_groups() {
+        use super::{bracket_submission, submission_batches};
+
+        let mut lists = vec!["prelude", "game a", "game b", "compare"];
+        let mut firsts = [0, 2];
+        let mut compare_at = Some(3);
+        bracket_submission(&mut lists, &mut firsts, &mut compare_at, "start", "end");
+        let cuts = firsts.iter().skip(1).copied();
+        assert_eq!(
+            submission_batches(&lists, compare_at, cuts).collect::<Vec<_>>(),
+            [(&["start", "prelude", "game a"][..], &[][..]), (&["game b"][..], &["compare", "end"][..])],
+        );
+        assert_eq!(
+            submission_batches(&lists, compare_at, std::iter::empty()).collect::<Vec<_>>(),
+            [(&["start", "prelude", "game a", "game b"][..], &["compare", "end"][..])],
+        );
+    }
+
+    #[test]
+    fn compare_submission_preserves_batches_without_a_compare() {
+        use super::{bracket_submission, submission_batches};
+
+        let mut lists = vec!["game a", "game b"];
+        let mut firsts = [0, 1];
+        let mut compare_at = None;
+        bracket_submission(&mut lists, &mut firsts, &mut compare_at, "start", "end");
+        assert_eq!(
+            submission_batches(&lists, compare_at, firsts.iter().skip(1).copied()).collect::<Vec<_>>(),
+            [(&["start", "game a"][..], &[][..]), (&["game b", "end"][..], &[][..])],
+        );
     }
 
     #[test]
