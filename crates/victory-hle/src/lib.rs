@@ -65,6 +65,8 @@ pub use victory_gpu::start_notice;
 pub use victory_gpu::reserve_upload_space;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use victory_gpu::diagnostics as journal_diagnostics;
 
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;

@@ -36,6 +36,8 @@ diagnostics = [
     "victory-hle/diagnostics",
     "victory-loader/diagnostics",
     "victory-shader/diagnostics",
+    "windows-sys/Win32_Security",
+    "windows-sys/Win32_System_Threading",
 ]
 # The A/B switches (`VICTORY_AB`) in a build without the rest of diagnostics.
 ab = ["victory-hle/ab"]

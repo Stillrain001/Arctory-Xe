@@ -8,9 +8,9 @@ use windows::Win32::Graphics::Direct3D12::{ID3D12CommandList, ID3D12CommandQueue
 use windows::core::{Interface, Result as WindowsResult};
 
 use super::{
-    CommandListIdentity, CommandListId, CommandListRecording, DirectKind, EventId, EventObject,
+    CheckpointError, CommandListIdentity, CommandListId, CommandListRecording, DirectKind, EventId, EventObject,
     ExecuteBatchId, FenceId, Journal, JournalSnapshot, Observation, Producer, QueueId,
-    QueueWaitSource, RecordingGeneration, WaitOutcome,
+    QueueWaitSource, RecordingGeneration, RollingStats, Timestamp, WaitOutcome,
 };
 
 use super::recording::{RecordingState, Transition, observe_bound};
@@ -75,6 +75,112 @@ pub fn freeze_direct_queue() -> Option<JournalSnapshot> {
     let journal = journal()?;
     journal.freeze();
     journal.try_snapshot()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RemovalObservation {
+    pub hresult: Option<u32>,
+    pub hresult_read: Timestamp,
+    pub frozen: bool,
+    pub frozen_read: Timestamp,
+}
+
+pub struct DirectCheckpoint {
+    pub snapshot: JournalSnapshot,
+    pub stats: RollingStats,
+    pub before: RemovalObservation,
+    pub after: RemovalObservation,
+}
+
+impl DirectCheckpoint {
+    /// A change or mismatch across individually sampled fields warrants
+    /// caution. An unchanged sample is still not an atomic observation.
+    pub fn removal_race_possible(&self) -> bool {
+        let before = self.before;
+        let after = self.after;
+        before.hresult != after.hresult
+            || before.frozen != after.frozen
+            || before.hresult.is_some() != before.frozen
+            || after.hresult.is_some() != after.frozen
+            || self.snapshot.frozen != after.frozen
+            || self.stats.frozen != after.frozen
+    }
+}
+
+/// Cold, non-consuming checkpoint. This does not initiate device removal or freeze.
+pub fn try_direct_checkpoint() -> Result<DirectCheckpoint, CheckpointError> {
+    capture_checkpoint(journal(), direct_device_removed_hresult)
+}
+
+fn capture_checkpoint(
+    journal: Option<&Journal>,
+    read_hresult: impl Fn() -> Option<u32>,
+) -> Result<DirectCheckpoint, CheckpointError> {
+    let journal = journal.ok_or(CheckpointError::NotReady)?;
+    let observe = || {
+        let hresult = read_hresult();
+        let hresult_read = Timestamp::now();
+        let frozen = journal.is_frozen();
+        RemovalObservation { hresult, hresult_read, frozen, frozen_read: Timestamp::now() }
+    };
+    let before = observe();
+    let (snapshot, stats) = journal.try_checkpoint()?;
+    let after = observe();
+    Ok(DirectCheckpoint { snapshot, stats, before, after })
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn uninitialised_and_busy_checkpoints_return_without_consuming() {
+        let journal = Journal::new_rolling(1, 4).unwrap();
+        let mut producer = journal.register_current(None).unwrap();
+        let id = producer.direct(DirectKind::QueueCreated, None, None, [0; 3]).unwrap();
+        assert_eq!(capture_checkpoint(None, || panic!("no journal")).err(), Some(CheckpointError::NotReady));
+        journal.with_removal_test_registry_held(|| {
+            assert_eq!(capture_checkpoint(Some(&journal), || None).err(), Some(CheckpointError::Busy));
+        });
+        for _ in 0..2 {
+            let checkpoint = capture_checkpoint(Some(&journal), || None).unwrap();
+            assert_eq!(checkpoint.snapshot.threads[0].events[0].id(), id);
+            assert_eq!(checkpoint.stats.retained, 1);
+            assert!(!checkpoint.removal_race_possible());
+        }
+        assert_eq!(journal.drain().threads[0].events[0].id(), id);
+    }
+
+    #[test]
+    fn checkpoint_records_overlap_with_freeze_and_preserves_raw_hresult() {
+        let journal = Journal::new_rolling(1, 2).unwrap();
+        let mut producer = journal.register_current(None).unwrap();
+        for _ in 0..3 {
+            producer.direct(DirectKind::QueueCreated, None, None, [0; 3]).unwrap();
+        }
+        let first = Cell::new(true);
+        let capture = capture_checkpoint(Some(&journal), || {
+            if first.replace(false) {
+                None
+            } else {
+                journal.freeze();
+                Some(0x887a_0006)
+            }
+        }).unwrap();
+        assert_eq!(capture.stats.overwritten, 1);
+        assert!(!capture.snapshot.frozen);
+        assert!(capture.after.frozen);
+        assert!(capture.before.hresult_read.ticks() <= capture.before.frozen_read.ticks());
+        assert!(capture.before.frozen_read.ticks() <= capture.after.hresult_read.ticks());
+        assert!(capture.after.hresult_read.ticks() <= capture.after.frozen_read.ticks());
+        assert_eq!(capture.after.hresult, Some(0x887a_0006));
+        assert!(capture.removal_race_possible());
+        let frozen = capture_checkpoint(Some(&journal), || Some(0x887a_0006)).unwrap();
+        assert!(frozen.snapshot.frozen);
+        assert!(!frozen.removal_race_possible());
+        assert_eq!(frozen.snapshot.threads[0].events.len(), 2);
+    }
 }
 
 fn publish(

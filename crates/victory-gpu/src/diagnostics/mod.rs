@@ -21,14 +21,17 @@ pub use identity::{
     ThreadInstanceId,
 };
 
-pub use journal::{Journal, JournalConfigError, Producer, PublishError, RegisterError, RollingStats};
+pub use journal::{CheckpointError, Journal, JournalConfigError, Producer, PublishError, RegisterError, RollingStats};
 pub use snapshot::{JournalSnapshot, SnapshotDecodeError, ThreadInfo, ThreadSnapshot};
 
 pub use fence::{FenceEvidence, FenceOperation, FenceOperationKind, FenceResult, FenceTimeline, QueueWaitSource, SignalDependency, WaitObservation};
 
 pub use direct::{Batch, BatchMember, DirectTimeline, DirectKind, MemberEvidence, Observation, RecordingHistory, SignalEvidence, WaitOutcome};
 #[cfg(all(windows, feature = "diagnostics"))]
-pub use direct_host::{direct_device_removed_hresult, direct_rolling_stats, drain_direct_queue, snapshot_direct_queue, freeze_direct_queue};
+pub use direct_host::{
+    DirectCheckpoint, RemovalObservation, direct_device_removed_hresult, direct_rolling_stats,
+    drain_direct_queue, freeze_direct_queue, snapshot_direct_queue, try_direct_checkpoint,
+};
 
 #[cfg(test)]
 mod tests;

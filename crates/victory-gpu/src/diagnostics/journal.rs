@@ -147,26 +147,39 @@ impl Channel {
         (start, (end.wrapping_sub(start) & POSITION), skipped)
     }
 
-    fn capture(&self, thread: ThreadInfo, consume: bool) -> (ThreadSnapshot, u64) {
+    fn capture(&self, thread: ThreadInfo, mode: CaptureMode) -> Result<(ThreadSnapshot, u64), CheckpointError> {
         // The registry serialises readers. A writer already admitted on a
         // full ring can only write the spare slot before observing the pin.
         let exited = self.exited.load(Acquire);
         let _pin = self.rolling.then(|| ReadPin::new(&self.reading));
         let head = self.head.load(if self.rolling { SeqCst } else { Acquire });
         let (start, len, skipped) = self.retained(head);
-        let (events, payloads) = (0..len).map(|offset| self.slot(start + offset).read()).unzip();
-        if consume {
+        let slots = (0..len).map(|offset| self.slot(start + offset).read());
+        let (events, payloads) = if mode == CaptureMode::Checkpoint {
+            let mut events = Vec::new();
+            let mut payloads = Vec::new();
+            events.try_reserve_exact(len as usize).map_err(|_| CheckpointError::AllocationFailed)?;
+            payloads.try_reserve_exact(len as usize).map_err(|_| CheckpointError::AllocationFailed)?;
+            for (event, payload) in slots {
+                events.push(event);
+                payloads.push(payload);
+            }
+            (events, payloads)
+        } else {
+            slots.unzip()
+        };
+        if mode == CaptureMode::Drain {
             // No producer may reuse these slots until their reads finish.
             self.tail.store(head & POSITION, Release);
         }
-        (ThreadSnapshot {
+        Ok((ThreadSnapshot {
             thread,
             exited,
             dropped_full: self.full.load(Relaxed) & !CLOSED,
             incomplete_at_freeze: head & (CLOSED | WRITING) == (CLOSED | WRITING),
             events,
             payloads,
-        }, skipped)
+        }, skipped))
     }
 }
 
@@ -192,6 +205,20 @@ struct Registry {
     reclaimed_full_drops: u64,
     reclaimed_incomplete: u64,
     overwritten: u64,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CaptureMode {
+    Snapshot,
+    Drain,
+    Checkpoint,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CheckpointError {
+    NotReady,
+    Busy,
+    AllocationFailed,
 }
 
 struct Inner {
@@ -342,6 +369,10 @@ impl Journal {
     /// Query on a consumer thread. Preview snapshots do not consume records.
     pub fn rolling_stats(&self) -> RollingStats {
         let registry = self.0.registry.lock().unwrap_or_else(|e| e.into_inner());
+        self.stats_with(&registry)
+    }
+
+    fn stats_with(&self, registry: &Registry) -> RollingStats {
         let mut stats = RollingStats {
             capacity: self.0.channels.iter().map(Channel::capacity).sum(),
             retained: 0,
@@ -368,7 +399,7 @@ impl Journal {
         #[cfg(all(test, windows, feature = "diagnostics"))]
         super::direct_host::removal_guard::assert_outside("snapshot");
         let mut registry = self.0.registry.lock().unwrap_or_else(|e| e.into_inner());
-        self.capture(&mut registry, false)
+        self.capture(&mut registry, CaptureMode::Snapshot).expect("ordinary snapshot allocation")
     }
 
     /// Takes unread events and reclaims exited channels. Persist each
@@ -377,7 +408,7 @@ impl Journal {
         #[cfg(all(test, windows, feature = "diagnostics"))]
         super::direct_host::removal_guard::assert_outside("drain");
         let mut registry = self.0.registry.lock().unwrap_or_else(|e| e.into_inner());
-        self.capture(&mut registry, true)
+        self.capture(&mut registry, CaptureMode::Drain).expect("ordinary drain allocation")
     }
 
     /// Capture without blocking if another reader owns the registry.
@@ -389,7 +420,26 @@ impl Journal {
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
-        Some(self.capture(&mut registry, false))
+        Some(self.capture(&mut registry, CaptureMode::Snapshot).expect("ordinary snapshot allocation"))
+    }
+
+    /// Preview and sample retention under one non-waiting registry acquisition.
+    /// Writers and freeze can advance while channels are sampled.
+    pub fn try_checkpoint(&self) -> Result<(JournalSnapshot, RollingStats), CheckpointError> {
+        #[cfg(all(test, windows, feature = "diagnostics"))]
+        super::direct_host::removal_guard::assert_outside("checkpoint capture");
+        let mut registry = match self.0.registry.try_lock() {
+            Ok(registry) => registry,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Err(CheckpointError::Busy),
+        };
+        let snapshot = self.capture(&mut registry, CaptureMode::Checkpoint)?;
+        Ok((snapshot, self.stats_with(&registry)))
+    }
+
+    #[cfg(all(windows, feature = "diagnostics"))]
+    pub(super) fn is_frozen(&self) -> bool {
+        self.0.frozen.load(Acquire)
     }
 
     #[cfg(all(test, windows, feature = "diagnostics"))]
@@ -398,7 +448,8 @@ impl Journal {
         test();
     }
 
-    fn capture(&self, registry: &mut Registry, consume: bool) -> JournalSnapshot {
+    fn capture(&self, registry: &mut Registry, mode: CaptureMode) -> Result<JournalSnapshot, CheckpointError> {
+        let consume = mode == CaptureMode::Drain;
         let mut snapshot = JournalSnapshot {
             frozen: self.0.frozen.load(Acquire),
             reclaimed_threads: registry.reclaimed_threads,
@@ -408,9 +459,13 @@ impl Journal {
             unregistered_events: self.0.unregistered.load(Relaxed) & !CLOSED,
             threads: Vec::new(),
         };
+        if mode == CaptureMode::Checkpoint {
+            let assigned = registry.owners.iter().flatten().count();
+            snapshot.threads.try_reserve_exact(assigned).map_err(|_| CheckpointError::AllocationFailed)?;
+        }
         for index in 0..registry.owners.len() {
             let Some(thread) = registry.owners[index] else { continue };
-            let (captured, skipped) = self.0.channels[index].capture(thread, consume);
+            let (captured, skipped) = self.0.channels[index].capture(thread, mode)?;
             if consume {
                 registry.overwritten = registry.overwritten.saturating_add(skipped);
             }
@@ -422,7 +477,7 @@ impl Journal {
             }
             snapshot.threads.push(captured);
         }
-        snapshot
+        Ok(snapshot)
     }
 }
 

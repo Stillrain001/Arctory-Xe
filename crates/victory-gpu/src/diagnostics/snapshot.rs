@@ -2,6 +2,7 @@
 //! operations and do not acquire live collector state.
 
 use std::collections::BTreeSet;
+use std::io::{self, Write};
 
 use super::{DiagnosticEvent, EventDecodeError, ThreadInstanceId};
 
@@ -71,13 +72,19 @@ impl JournalSnapshot {
     /// then v2's unregistered-count word, 32-byte thread headers, and
     /// event records. V2 records append three words to the v1 envelope.
     pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.write_to(&mut out).expect("writes to a Vec cannot return an I/O error");
+        out
+    }
+
+    /// Writes the existing v1/v2 format to a cold-path consumer.
+    pub fn write_to(&self, mut out: impl Write) -> io::Result<()> {
         #[cfg(all(test, windows, feature = "diagnostics"))]
         super::direct_host::removal_guard::assert_outside("snapshot encoding");
-        let mut out = Vec::new();
-        out.extend_from_slice(&MAGIC);
+        out.write_all(&MAGIC)?;
         let version = if self.unregistered_events != 0 || self.threads.iter().any(|row| row.payloads.iter().any(|p| *p != [0; 3])) { V2 } else { V1 };
-        out.extend_from_slice(&version.to_le_bytes());
-        out.extend_from_slice(&[u8::from(self.frozen), 0, 0, 0, 0, 0]);
+        out.write_all(&version.to_le_bytes())?;
+        out.write_all(&[u8::from(self.frozen), 0, 0, 0, 0, 0])?;
         for value in [
             self.reclaimed_threads,
             self.reclaimed_full_drops,
@@ -85,30 +92,30 @@ impl JournalSnapshot {
             self.rejected_registrations,
             self.threads.len() as u64,
         ] {
-            out.extend_from_slice(&value.to_le_bytes());
+            out.write_all(&value.to_le_bytes())?;
         }
         if version == V2 {
-            out.extend_from_slice(&self.unregistered_events.to_le_bytes());
+            out.write_all(&self.unregistered_events.to_le_bytes())?;
         }
         for row in &self.threads {
-            out.extend_from_slice(&row.thread.id.get().to_le_bytes());
-            out.extend_from_slice(&row.thread.os_tid.unwrap_or(0).to_le_bytes());
+            out.write_all(&row.thread.id.get().to_le_bytes())?;
+            out.write_all(&row.thread.os_tid.unwrap_or(0).to_le_bytes())?;
             let flags = u8::from(row.exited)
                 | (u8::from(row.incomplete_at_freeze) << 1)
                 | (u8::from(row.thread.os_tid.is_some()) << 2);
-            out.extend_from_slice(&[flags, 0, 0, 0]);
-            out.extend_from_slice(&row.dropped_full.to_le_bytes());
-            out.extend_from_slice(&(row.events.len() as u64).to_le_bytes());
+            out.write_all(&[flags, 0, 0, 0])?;
+            out.write_all(&row.dropped_full.to_le_bytes())?;
+            out.write_all(&(row.events.len() as u64).to_le_bytes())?;
             for (index, event) in row.events.iter().enumerate() {
-                out.extend_from_slice(&event.to_bytes());
+                out.write_all(&event.to_bytes())?;
                 if version == V2 {
                     for word in row.payload(index).unwrap_or_default() {
-                        out.extend_from_slice(&word.to_le_bytes());
+                        out.write_all(&word.to_le_bytes())?;
                     }
                 }
             }
         }
-        out
+        Ok(())
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SnapshotDecodeError> {

@@ -10,6 +10,10 @@ mod native_1440p;
 #[path = "heap_budget.rs"]
 mod heap_budget;
 
+#[cfg(all(windows, feature = "diagnostics"))]
+#[path = "run/checkpoint.rs"]
+mod checkpoint;
+
 /// The image folder `images` with `suffix` added to its name, made if it is
 /// missing: an image patched further goes beside the others.
 fn image_folder_with(images: &Path, suffix: &str) -> Result<std::path::PathBuf> {
@@ -829,8 +833,14 @@ pub fn run(
         println!("display        the power plan's own screen timeout (VICTORY_KEEP_AWAKE=0)");
         None
     };
+    #[cfg(feature = "diagnostics")]
+    let checkpoints = checkpoint::Checkpoints::from_env();
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
+    #[cfg(feature = "diagnostics")]
+    if let Some(mut checkpoints) = checkpoints {
+        checkpoints.serve_until_exit(&main);
+    }
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
