@@ -1358,8 +1358,11 @@ fn sample_submitter_stack(id: u32) {
                 break;
             }
             let at = frame.AddrPC.Offset;
+            #[cfg(feature = "diagnostics")]
             let name = crate::timeline::report::name_at(at as usize)
                 .unwrap_or_else(|| format!("{at:#x}"));
+            #[cfg(not(feature = "diagnostics"))]
+            let name = format!("{at:#x}");
             frames.push(name);
         }
     }
@@ -8500,8 +8503,16 @@ impl Host {
                     // Every copy first, then one barrier call, then every
                     // pass: a wait between each copy and its pass had the
                     // card do them one after the other.
-                    let mut sent = Vec::new();
-                    let mut transitioned = Vec::new();
+                    // Track only writes recorded in this list. The preceding DIRECT
+                    // submission has completed its buffer-state decay before this runs.
+                    let mut writes = std::collections::HashMap::new();
+                    if let Some(looks) = &looks {
+                        for (shadow, _) in &dirty {
+                            if looks.hold(shadow) {
+                                writes.insert(shadow.buffer.as_raw(), D3D12_RESOURCE_STATE_COPY_DEST);
+                            }
+                        }
+                    }
                     if let Some(own) = &own {
                         // Only the private snapshot is immutable for the entire
                         // asynchronous transfer. Keep shared staging on DIRECT.
@@ -8514,18 +8525,12 @@ impl Host {
                                 }
                             }
                         }
-                        own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)),
-                            upload_slot.as_ref().and_then(upq::Slot::bounce));
+                        own.record(self, list, &dirty, &mut writes, upload_slot.as_ref().and_then(upq::Slot::bounce));
                     }
                     for (shadow, ranges) in &dirty {
-                        let Some((staging, before, _)) = shadow.card_sides() else {
+                        let Some((staging, _, _)) = shadow.card_sides() else {
                             continue;
                         };
-                        // RUN73/527：**只在当前 list 真的对该副本做过复制时**才转状态。
-                        // 复制把副本留在 COPY_DEST，随后被当作 SRV 用——必须转；
-                        // 没复制（私有快照在别的 list 里复制）就不能声明
-                        // COPY_DEST→SRV，否则前状态与实际不符（id=527）。
-                        let mut copied = false;
                         if own.is_none() && !ranges.is_empty() {
                             if let Some(staging) = staging {
                                 for &(a, b) in ranges.iter() {
@@ -8535,31 +8540,26 @@ impl Host {
                                 let upload = self.snapshot_private_ranges(list, &shadow.buffer, shadow.card_data(), ranges);
                                 fallback_uploads.push(upload);
                             }
-                            copied = true;
+                            writes.insert(shadow.buffer.as_raw(), D3D12_RESOURCE_STATE_COPY_DEST);
                         }
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
                         crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
-                        if copied {
-                            let raw = shadow.buffer.as_raw();
-                            if !transitioned.contains(&raw) {
-                                transitioned.push(raw);
-                                // RUN83：复制把副本写成 COPY_DEST；前状态取实际值
-                                // （复制前可能是 COMMON/SRV），转后写回 Card.state。
-                                let was = shadow.card_state().map(|s| D3D12_RESOURCE_STATES(s.load(Ordering::Relaxed) as i32))
-                                    .unwrap_or(D3D12_RESOURCE_STATE_COMMON);
-                                sent.push(transition(
-                                    &shadow.buffer,
-                                    was,
-                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                ));
-                                if let Some(s) = shadow.card_state() {
-                                    s.store(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32, Ordering::Relaxed);
-                                }
-                            }
+                    }
+                    // Snapshot the hash bindings used by this recording. A resource with
+                    // no write in this list can promote from COMMON at its first SRV use.
+                    let mut sent = Vec::new();
+                    let mut rehash = Vec::new();
+                    for (shadow, ranges) in &dirty {
+                        let Some(before_gpu) = shadow.card_before_gpu() else {
+                            continue;
+                        };
+                        if let Some(was) = writes.remove(&shadow.buffer.as_raw()) {
+                            sent.push(transition(&shadow.buffer, was, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
                         }
+                        rehash.push((shadow, ranges, before_gpu));
                     }
                     if !sent.is_empty() {
                         crate::barstat::rb(list, &sent);
@@ -8569,26 +8569,8 @@ impl Host {
                     let differs_gpu = shared.differs.0.GetGPUVirtualAddress();
                     let jobs_gpu = shared.jobs.0.GetGPUVirtualAddress();
                     let jobs_cap = (shared.jobs.2 / 8) as u32;
-                    for (shadow, ranges) in &dirty {
-                        let (Some(before_gpu), size) = (shadow.card_before_gpu(), shadow.card_hash_size()) else {
-                            continue;
-                        };
-                        // RUN83：绑定为 SRV 前，**读资源级状态**（跨 list 累积）——
-                        // 已 SRV 则跳过（避 527）；否则按实际状态转（避 538）。
-                        let raw = shadow.buffer.as_raw();
-                        let was = shadow.card_state()
-                            .map(|s| D3D12_RESOURCE_STATES(s.load(Ordering::Relaxed) as i32))
-                            .unwrap_or(D3D12_RESOURCE_STATE_COMMON);
-                        if was != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE {
-                            list.ResourceBarrier(&[transition(
-                                &shadow.buffer,
-                                was,
-                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                            )]);
-                            if let Some(s) = shadow.card_state() {
-                                s.store(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32, Ordering::Relaxed);
-                            }
-                        }
+                    for (shadow, ranges, before_gpu) in rehash {
+                        let size = shadow.card_hash_size();
                         // No twin (it cost the card the copy's size again,
                         // 399 MB in run 75): `before` holds a 128-bit hash
                         // of each 64 KiB piece. The pieces just sent up are
@@ -9401,8 +9383,8 @@ impl Host {
         };
         let wait_for_fetch = || {
             let waiting = fetch_fence_time.is_some().then(Instant::now);
-            // SAFETY: this thread owns the event and armed it for this fetch.
-            unsafe { WaitForSingleObject(event, INFINITE) };
+            // SAFETY: this thread owns the fetch fence and event.
+            unsafe { wait_host_fence(&fence, sent, event, "relay fetch") };
             if let (Some(waiting), Some(elapsed)) = (waiting, fetch_fence_time) {
                 *elapsed = waiting.elapsed();
             }
@@ -9425,7 +9407,6 @@ impl Host {
                     queue.ExecuteCommandLists(&lists);
                     queue.Signal(&fence, sent)?;
                     meanwhile();
-                    fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
                     wait_for_fetch();
@@ -9441,7 +9422,6 @@ impl Host {
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
                 meanwhile();
-                fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
                 wait_for_fetch();
@@ -9809,9 +9789,8 @@ impl Host {
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
-                    self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    wait_host_fence(&self.fence, *submitted, self.event, "card copy-back");
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -9905,6 +9884,7 @@ impl Host {
     pub(crate) fn execute_unwaited(&self, list: &HostList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // One sender at a time, as for every other submission to this queue.
         let _order = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        wait_sent();
         // SAFETY: a closed list on our queue; the caller keeps it and what it names alive until `value`.
         unsafe {
             self.queue.ExecuteCommandLists(&[Some(list.list.cast()?)]);
@@ -10202,19 +10182,14 @@ impl Host {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the fence and event are ours, under the
                 // submission lock; `submitted` is the last value signalled.
-                unsafe {
-                    match self.fence.SetEventOnCompletion(*submitted, self.event) {
-                        Ok(()) => {
-                            working(false);
-                            #[cfg(feature = "diagnostics")]
-                            let _card = crate::timeline::card_wait(Some(*submitted));
-                            WaitForSingleObject(self.event, INFINITE);
-                            stood(waiting);
-                            working(true);
-                        }
-                        Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
-                    }
+                working(false);
+                {
+                    #[cfg(feature = "diagnostics")]
+                    let _card = crate::timeline::card_wait(Some(*submitted));
+                    unsafe { wait_host_fence(&self.fence, *submitted, self.event, "settle flights") };
                 }
+                stood(waiting);
+                working(true);
                 let gpu = waiting.elapsed();
                 LATE_STATS[12].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
                 LATE_WAITED[why.min(10)].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -18829,6 +18804,8 @@ pub fn log_defrag_counters() {
 
 impl Host {
     fn read_defrag_counters(&self) -> Option<(u64, u64, u64)> {
+        let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        wait_sent();
         let slot = DEFRAG_COUNTER.lock().unwrap_or_else(|e| e.into_inner());
         let counter = slot.as_ref()?;
         if !counter.armed {
@@ -18854,6 +18831,7 @@ impl Host {
             self.queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
             self.queue.Signal(&fence, 1).ok()?;
+            drop(submitted);
             if fence.GetCompletedValue() < 1 {
                 let event = CreateEventW(None, false, false, None).ok()?;
                 fence.SetEventOnCompletion(1, event).ok()?;

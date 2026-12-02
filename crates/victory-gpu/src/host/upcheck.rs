@@ -198,7 +198,7 @@ pub(super) fn record(
         let mut seen = std::collections::HashSet::new();
         let done: Vec<D3D12_RESOURCE_BARRIER> = all
             .iter()
-            .filter(|(s, _)| seen.insert(std::sync::Arc::as_ptr(s) as usize))
+            .filter(|(s, _)| seen.insert(s.buffer.as_raw()))
             .map(|(s, _)| transition(&s.buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST))
             .collect();
         crate::barstat::rb(list, &done);

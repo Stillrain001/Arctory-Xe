@@ -728,18 +728,13 @@ impl Drop for TakeScratchGuard {
 #[derive(Default)]
 struct RecordScratch {
     first: Vec<D3D12_RESOURCE_BARRIER>,
-    last: Vec<D3D12_RESOURCE_BARRIER>,
 }
 
 impl RecordScratch {
     fn reset(&mut self) {
         self.first.clear();
-        self.last.clear();
         if self.first.capacity() > MAX_BARRIER_SCRATCH_CAP {
             self.first = Vec::new();
-        }
-        if self.last.capacity() > MAX_BARRIER_SCRATCH_CAP {
-            self.last = Vec::new();
         }
     }
 }
@@ -754,7 +749,6 @@ impl RecordScratchGuard {
     fn take() -> Self {
         let mut s = RECORD_SCRATCH.with(|c| c.take()).unwrap_or_default();
         s.first.clear();
-        s.last.clear();
         Self(s)
     }
 }
@@ -1028,9 +1022,9 @@ impl Own {
         }
     }
 
-    /// Records the sends into `list`; the copies that `looked` says are in
-    /// `COPY_DEST`, the others in the common state. Those with a "before" are
-    /// left readable by compute shaders.
+    /// Records the sends into `list`. `writes` starts with the destinations
+    /// transitioned by the diagnostic look; it ends with the copy/scatter
+    /// states that rehash must transition before binding an SRV.
     ///
     /// # Safety
     /// An open list of ours, whose compute state is set anew behind this.
@@ -1039,41 +1033,27 @@ impl Own {
         host: &Host,
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
-        looked: impl Fn(&Shadow) -> bool,
+        writes: &mut std::collections::HashMap<*mut core::ffi::c_void, D3D12_RESOURCE_STATES>,
         from: Option<&ID3D12Resource>,
     ) {
         let source = from.unwrap_or(&self.memory.buffer);
-        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let mut scratch = RecordScratchGuard::take();
-        let (first, last) = (&mut scratch.0.first, &mut scratch.0.last);
+        let first = &mut scratch.0.first;
         for ((shadow, _), copy) in dirty.iter().zip(&self.plan.copies) {
             let copy_runs = self.plan.copy_runs(copy);
             for &(a, from, n) in copy_runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
             }
-            let mut state = (looked(shadow) || !copy_runs.is_empty()).then_some(dest);
-            if copy.pairs.1 > 0 {
-                if let Some(was) = state {
-                    first.push(transition(&shadow.buffer, was, write));
-                    // RUN83：录制后更新资源级状态（跨 list 追踪）。
-                    if let Some(s) = shadow.card_state() {
-                        s.store(write.0 as u32, Ordering::Relaxed);
-                    }
-                }
-                state = Some(write);
+            if !copy_runs.is_empty() {
+                writes.insert(shadow.buffer.as_raw(), dest);
             }
-            let hashed = shadow.card_has_before();
-            if let Some(was) = state
-                && hashed
-                && (!copy_runs.is_empty() || copy.pairs.1 > 0)
-            {
-                last.push(transition(&shadow.buffer, was, read));
-                if let Some(s) = shadow.card_state() {
-                    s.store(read.0 as u32, Ordering::Relaxed);
-                }
+        }
+        for ((shadow, _), _) in dirty.iter().zip(&self.plan.copies).filter(|(_, c)| c.pairs.1 > 0) {
+            if writes.insert(shadow.buffer.as_raw(), write) == Some(dest) {
+                first.push(transition(&shadow.buffer, dest, write));
             }
         }
         // SAFETY: the caller's; live objects.
@@ -1081,9 +1061,10 @@ impl Own {
             if !first.is_empty() {
                 crate::barstat::rb(list, first);
             }
-            if let Some(pass) = pass(host)
-                && self.plan.copies.iter().any(|c| c.pairs.1 > 0)
-            {
+            if self.plan.copies.iter().any(|c| c.pairs.1 > 0) {
+                let Some(pass) = pass(host) else {
+                    fail(format_args!("the submission-owned scatter pipeline is missing"));
+                };
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
                 list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
@@ -1100,9 +1081,6 @@ impl Own {
                         done += n;
                     }
                 }
-            }
-            if !last.is_empty() {
-                crate::barstat::rb(list, last);
             }
         }
     }
