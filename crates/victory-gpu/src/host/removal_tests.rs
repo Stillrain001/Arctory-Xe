@@ -55,28 +55,50 @@ fn exercise_child(scenario: &str) {
     }
     #[cfg(feature = "diagnostics")]
     {
-        use super::direct_host::{QueueTrace, removal_test_journal};
-        use crate::diagnostics::{DirectKind, EventKind, PublishError};
+        use super::direct_host::{QueueTrace, removal_test_journal, removal_test_producer_tls_accessed};
+        use crate::diagnostics::{DirectKind, EventKind, PublishError, direct_device_removed_hresult};
 
         let queue = QueueTrace::main();
+        assert_eq!(direct_device_removed_hresult(), None);
         if scenario == "off" {
             assert!(removal_test_journal().is_none());
+            assert!(!removal_test_producer_tls_accessed());
             report_removal(&queue);
+            assert!(!removal_test_producer_tls_accessed());
             assert!(removal_test_journal().is_none());
+            assert_eq!(direct_device_removed_hresult(), None);
             return;
         }
         let journal = removal_test_journal().expect("collector was enabled");
         assert!(!journal.snapshot().frozen);
+        // Normal QueueCreated publication proves the TLS-access probe sees
+        // real accesses. The fresh threads below must stay at zero accesses.
+        assert!(removal_test_producer_tls_accessed());
         let prior = journal.snapshot().threads[0].events[0].id();
+        let cold_fault = || {
+            assert!(!removal_test_producer_tls_accessed());
+            report_removal(&queue);
+            assert!(!removal_test_producer_tls_accessed());
+        };
+        let fault_on_fresh_thread = || std::thread::scope(|threads| {
+            threads.spawn(cold_fault).join().unwrap();
+        });
 
         match scenario {
             "record" => report_removal(&queue),
-            "registry_busy" => {
-                // A fresh faulting thread has no TLS producer. Holding the
-                // registry here rules out registration and snapshot acquisition.
-                journal.with_removal_test_registry_held(|| std::thread::scope(|threads| {
-                    threads.spawn(|| report_removal(&queue)).join().unwrap();
-                }));
+            "cold" => fault_on_fresh_thread(),
+            "registry_busy" => journal.with_removal_test_registry_held(fault_on_fresh_thread),
+            "concurrent" => {
+                const THREADS: usize = 8;
+                let barrier = std::sync::Barrier::new(THREADS);
+                std::thread::scope(|threads| {
+                    for _ in 0..THREADS {
+                        threads.spawn(|| {
+                            barrier.wait();
+                            cold_fault();
+                        });
+                    }
+                });
             }
             "full" => {
                 // The existing thread's ring is occupied by QueueCreated
@@ -92,22 +114,15 @@ fn exercise_child(scenario: &str) {
         assert_eq!(snapshot.threads.len(), 1);
         let row = &snapshot.threads[0];
         assert_eq!(row.events[0].id(), prior);
-        let recorded: Vec<_> = row.events.iter().enumerate().filter_map(|(i, event)| {
-            (DirectKind::decode(event.kind) == Some(DirectKind::DeviceRemoved)).then(|| row.payload(i).unwrap())
-        }).collect();
-        match scenario {
-            "record" => assert_eq!(recorded, [[u64::from(REASON.0 as u32), 0, 0]]),
-            "registry_busy" => {
-                assert!(recorded.is_empty());
-                assert_eq!(snapshot.unregistered_events, 1);
-                assert_eq!(snapshot.rejected_registrations, 0);
-            }
-            "full" => {
-                assert!(recorded.is_empty());
-                assert_eq!(row.dropped_full, 1);
-            }
-            _ => unreachable!(),
-        }
+        assert!(row.events.iter().all(|event| DirectKind::decode(event.kind) != Some(DirectKind::DeviceRemoved)));
+        assert_eq!(row.events.len(), if scenario == "full" { 4096 } else { 1 });
+        assert_eq!(row.dropped_full, 0);
+        assert_eq!(snapshot.unregistered_events, 0);
+        assert_eq!(snapshot.rejected_registrations, 0);
+
+        assert_eq!(direct_device_removed_hresult(), Some(REASON.0 as u32));
+        queue.removed(0);
+        assert_eq!(direct_device_removed_hresult(), Some(REASON.0 as u32));
         let mut producer = super::direct_host::take_removal_test_producer();
         assert_eq!(producer.record(EventKind::OBJECT_CREATED, None, None), Err(PublishError::Frozen));
     }
@@ -124,7 +139,7 @@ fn removal_hotfix_preserves_report_without_snapshot_or_io() {
     // Fresh processes isolate the real OnceLock opt-in, TLS producer and
     // Windows temp-directory selection without mutating the test process env.
     if cfg!(feature = "diagnostics") {
-        for scenario in ["off", "record", "registry_busy", "full"] {
+        for scenario in ["off", "record", "cold", "registry_busy", "full", "concurrent"] {
             run_child(scenario);
         }
     } else {

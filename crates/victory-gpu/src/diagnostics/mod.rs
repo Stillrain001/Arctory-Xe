@@ -23,7 +23,7 @@ pub use snapshot::{JournalSnapshot, SnapshotDecodeError, ThreadInfo, ThreadSnaps
 
 pub use direct::{Batch, BatchMember, DirectTimeline, DirectKind, Observation, SignalEvidence, WaitOutcome};
 #[cfg(all(windows, feature = "diagnostics"))]
-pub use direct_host::{drain_direct_queue, snapshot_direct_queue, freeze_direct_queue};
+pub use direct_host::{direct_device_removed_hresult, drain_direct_queue, snapshot_direct_queue, freeze_direct_queue};
 
 #[cfg(test)]
 mod tests;

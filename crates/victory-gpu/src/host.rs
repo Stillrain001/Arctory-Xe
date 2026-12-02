@@ -1689,10 +1689,10 @@ fn append_device_removed(
     error: &windows::core::Error,
     #[cfg(feature = "diagnostics")] queue: &direct_host::QueueTrace,
 ) {
-    use std::fmt::Write;
-    let _ = write!(text, "; device removed: {error}");
     #[cfg(feature = "diagnostics")]
     queue.removed(error.code().0 as u32);
+    use std::fmt::Write;
+    let _ = write!(text, "; device removed: {error}");
 }
 
 fn finish_host_failure(text: &str, callback: &OnceLock<fn(&str) -> !>) -> ! {
