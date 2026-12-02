@@ -1419,8 +1419,14 @@ pub(super) mod put_off {
     static MOVED: Condvar = Condvar::new();
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
+    struct OwnedFence {
+        #[cfg(feature = "diagnostics")]
+        _trace: crate::diagnostics::direct_host::FenceTrace,
+        fence: Fence,
+    }
+
     fn ours(device: &ID3D12Device) -> Option<&'static Fence> {
-        static OURS: OnceLock<Option<Fence>> = OnceLock::new();
+        static OURS: OnceLock<Option<OwnedFence>> = OnceLock::new();
         OURS.get_or_init(|| {
             // SAFETY: a plain fence of our own.
             let fence = Fence(unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?);
@@ -1430,9 +1436,13 @@ pub(super) mod put_off {
                 return None;
             }
             tracing::info!("fills on learned pages are done when the card gets to their submission (VICTORY_LATE_FILLS=1)");
-            Some(fence)
+            Some(OwnedFence {
+                #[cfg(feature = "diagnostics")]
+                _trace: crate::diagnostics::direct_host::FenceTrace::new(&fence.0),
+                fence,
+            })
         })
-        .as_ref()
+        .as_ref().map(|owned| &owned.fence)
     }
 
     /// The fills `fills` (upload memory, place, length) of the submission

@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-use super::{Host, Observation, close_direct_list, direct_host};
+use super::{Host, close_direct_list, direct_host};
 
 /// Query/list pairs kept in the ring; reuse is guarded by their actual fence.
 const SPANS: usize = 512;
@@ -114,8 +114,7 @@ impl Host {
             .as_mut()?;
         let i = spans.next;
         // SAFETY: a plain query of the fence that follows this ring's lists.
-        let completed = unsafe { self.fence.GetCompletedValue() };
-        direct_host::observe(&self.fence, completed, Observation::SpanSlot, None);
+        let completed = unsafe { query_direct_fence!(&self.fence, SpanSlot, None) };
         let Some(read) = reserve_slot(&mut spans.last_fence[i], completed, target) else {
             spans.sums.skipped += 1;
             return None;

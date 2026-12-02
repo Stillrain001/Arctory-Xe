@@ -20,6 +20,31 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
+macro_rules! query_direct_fence {
+    ($fence:expr, $source:ident, $wait:expr) => {{
+        let fence = $fence;
+        #[cfg(feature = "diagnostics")]
+        let call = crate::diagnostics::direct_host::completion_begin(fence, crate::diagnostics::Observation::$source, $wait);
+        let completed = fence.GetCompletedValue();
+        #[cfg(feature = "diagnostics")]
+        crate::diagnostics::direct_host::completion_end(call, completed);
+        completed
+    }};
+}
+pub(crate) use query_direct_fence;
+
+macro_rules! wait_on_queue {
+    ($queue:expr, $fence:expr, $value:expr, $source:ident) => {{
+        let (queue, fence, value) = ($queue, $fence, $value);
+        #[cfg(feature = "diagnostics")]
+        let call = crate::diagnostics::direct_host::queue_wait_begin(queue, fence, value, crate::diagnostics::QueueWaitSource::$source);
+        let result = queue.Wait(fence, value);
+        #[cfg(feature = "diagnostics")]
+        crate::diagnostics::direct_host::queue_wait_end(call, value, &result);
+        result
+    }};
+}
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -39,7 +64,13 @@ pub(crate) fn texture_state(state: u32) -> u32 {
 const RTV_RING: u32 = 1024;
 
 #[cfg(feature = "diagnostics")]
-use crate::diagnostics::{Observation, WaitOutcome, direct_host};
+use crate::diagnostics::{WaitOutcome, direct_host};
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DirectSignal {
+    #[cfg(feature = "diagnostics")]
+    pub(crate) end: Option<crate::diagnostics::EventId>,
+}
 
 #[derive(Clone, Copy, Default)]
 struct DirectBatch {
@@ -726,7 +757,14 @@ fn resident_later() -> bool {
 }
 
 /// The fence [`resident_soon`] asks with, and the device that asks.
-static LATER: OnceLock<Option<(ID3D12Device3, ID3D12Fence)>> = OnceLock::new();
+static LATER: OnceLock<Option<ResidencyFence>> = OnceLock::new();
+
+struct ResidencyFence {
+    #[cfg(feature = "diagnostics")]
+    _trace: direct_host::FenceTrace,
+    asker: ID3D12Device3,
+    fence: ID3D12Fence,
+}
 /// The last value asked for, and the last one [`settle`] waited for.
 static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SETTLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -741,10 +779,18 @@ pub(crate) fn resident_soon(device: &ID3D12Device, object: &impl Interface, map:
         return Ok(());
     }
     if resident_later()
-        && let Some((asker, fence)) = LATER
+        && let Some(ResidencyFence { asker, fence, .. }) = LATER
             .get_or_init(|| {
                 // SAFETY: plain creation.
-                let made = device.cast::<ID3D12Device3>().and_then(|d| Ok((d, unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? })));
+                let made = device.cast::<ID3D12Device3>().and_then(|asker| {
+                    let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
+                    Ok(ResidencyFence {
+                        #[cfg(feature = "diagnostics")]
+                        _trace: direct_host::FenceTrace::new(&fence),
+                        asker,
+                        fence,
+                    })
+                });
                 made.inspect_err(|e| tracing::warn!(error = %e, "no EnqueueMakeResident: new memory is waited for where it is made")).ok()
             })
             .as_ref()
@@ -778,7 +824,7 @@ pub(crate) fn settle() {
 fn wait_asked(asked: u64) {
     // (The event's handle as a number: a handle is not Send.)
     static WAITING: Mutex<Option<usize>> = Mutex::new(None);
-    let Some(Some((asker, fence))) = LATER.get() else { return };
+    let Some(Some(ResidencyFence { asker, fence, .. })) = LATER.get() else { return };
     let started = std::time::Instant::now();
     let mut event = WAITING.lock().unwrap_or_else(|e| e.into_inner());
     if SETTLED.load(Ordering::Acquire) >= asked {
@@ -832,11 +878,11 @@ pub(crate) fn before_send(queue: &ID3D12CommandQueue) {
     if asked == 0 {
         return;
     }
-    let Some(Some((_, fence))) = LATER.get() else { return };
+    let Some(Some(ResidencyFence { fence, .. })) = LATER.get() else { return };
     // SAFETY: our fence and a live queue.
     unsafe {
         if fence.GetCompletedValue() < asked {
-            let _ = queue.Wait(fence, asked);
+            let _ = wait_on_queue!(queue, fence, asked, Residency);
             LATER_STATS[5].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1560,13 +1606,11 @@ fn card_clock_watch(clock: &'static CardClock) {
         };
         // SAFETY: the clock's fence and this thread's event.
         seen = target;
-        if !matches!(unsafe { set_direct_event_and_wait(&clock.fence, target, event) }, Ok(WAIT_OBJECT_0)) {
+        if !matches!(unsafe { set_direct_event_and_wait(&clock.fence, target, event, DirectSignal::default()) }, Ok(WAIT_OBJECT_0)) {
             continue;
         }
         // SAFETY: the clock's existing query after a successful wait.
-        let completed = unsafe { clock.fence.GetCompletedValue() };
-        #[cfg(feature = "diagnostics")]
-        direct_host::observe(&clock.fence, completed, Observation::Clock, None);
+        let completed = unsafe { query_direct_fence!(&clock.fence, Clock, None) };
         if !(target..u64::MAX).contains(&completed) {
             continue;
         }
@@ -2094,7 +2138,11 @@ fn create() -> anyhow::Result<Host> {
         say_separation_switches();
         Ok(Host {
             #[cfg(feature = "diagnostics")]
-            direct_queue: direct_host::QueueTrace::main(),
+            direct_queue: {
+                let trace = direct_host::QueueTrace::main();
+                trace.bind_main(&queue);
+                trace
+            },
             #[cfg(feature = "diagnostics")]
             _direct_fence: direct_host::FenceTrace::new(&fence),
             device,
@@ -6999,9 +7047,9 @@ fn direct_wait_completion(completed: u64, target: u64) -> WaitOutcome {
 /// Existing probe waits that use the Win32 result as their only completion
 /// evidence and do not query GetCompletedValue again.
 #[inline]
-unsafe fn set_direct_event_and_wait(fence: &ID3D12Fence, target: u64, event: HANDLE) -> windows::core::Result<windows::Win32::Foundation::WAIT_EVENT> {
+unsafe fn set_direct_event_and_wait(fence: &ID3D12Fence, target: u64, event: HANDLE, _signal: DirectSignal) -> windows::core::Result<windows::Win32::Foundation::WAIT_EVENT> {
     #[cfg(feature = "diagnostics")]
-    let begin = direct_host::wait_begin(fence, target);
+    let begin = direct_host::wait_begin(fence, target, _signal.end);
     // SAFETY: the probe owns both objects and uses its original event.
     let armed = unsafe { fence.SetEventOnCompletion(target, event) };
     #[cfg(feature = "diagnostics")]
@@ -7018,9 +7066,9 @@ unsafe fn set_direct_event_and_wait(fence: &ID3D12Fence, target: u64, event: HAN
     Ok(status)
 }
 
-unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, context: &str) {
+unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, context: &str, _signal: DirectSignal) {
     #[cfg(feature = "diagnostics")]
-    let begun = direct_host::wait_begin(fence, target);
+    let begun = direct_host::wait_begin(fence, target, _signal.end);
     // SAFETY: the caller's fence and event, alive for the whole wait.
     if let Err(e) = unsafe { fence.SetEventOnCompletion(target, event) } {
         #[cfg(feature = "diagnostics")]
@@ -7035,12 +7083,9 @@ unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, conte
         direct_host::wait_end(fence, target, begun, direct_wait_status(status), status.0);
         fail(format_args!("{context}: fence wait failed: {status:?}"));
     }
-    let completed = unsafe { fence.GetCompletedValue() };
+    let completed = unsafe { query_direct_fence!(fence, AfterWait, begun) };
     #[cfg(feature = "diagnostics")]
-    {
-        direct_host::observe(fence, completed, Observation::AfterWait, begun);
-        direct_host::wait_end(fence, target, begun, direct_wait_completion(completed, target), status.0);
-    }
+    direct_host::wait_end(fence, target, begun, direct_wait_completion(completed, target), status.0);
     if !fence_reached(completed, target) {
         fail(format_args!("{}", fence_short(context, completed, target)));
     }
@@ -7089,7 +7134,7 @@ fn late_helper() {
         #[cfg(feature = "diagnostics")]
         let _card = crate::timeline::card_wait(Some(target));
         // SAFETY: our fence and event.
-        unsafe { wait_host_fence(&host.fence, target, event, "late helper") };
+        unsafe { wait_host_fence(&host.fence, target, event, "late helper", DirectSignal::default()) };
         {
             let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
             // Something newer went up meanwhile: the card is waited for
@@ -7212,6 +7257,8 @@ mod beside {
     }
 
     struct Beside {
+        #[cfg(feature = "diagnostics")]
+        _trace: direct_host::FenceTrace,
         fence: ID3D12Fence,
         jobs: Mutex<std::sync::mpsc::Sender<Job>>,
         sent: AtomicU64,
@@ -7260,6 +7307,8 @@ mod beside {
                 }
                 tracing::info!("fills of upload memory that wait for flights are made beside the submission (VICTORY_TEAM_FAST=1)");
                 Some(Beside {
+                    #[cfg(feature = "diagnostics")]
+                    _trace: direct_host::FenceTrace::new(&fence),
                     fence,
                     jobs: Mutex::new(jobs),
                     sent: AtomicU64::new(0),
@@ -7349,7 +7398,7 @@ mod beside {
         }
         drop(jobs);
         // SAFETY: our fence and queue.
-        if let Err(e) = unsafe { queue.Wait(&beside.fence, value) } {
+        if let Err(e) = unsafe { wait_on_queue!(queue, &beside.fence, value, BesideFill) } {
             fail(format_args!("a submission could not wait for its fills made beside ({e})"));
         }
     }
@@ -7437,9 +7486,7 @@ fn relay_worker() {
                     })
                     .collect();
                 // SAFETY: a plain query.
-                let completed = unsafe { host.fence.GetCompletedValue() };
-                #[cfg(feature = "diagnostics")]
-                direct_host::observe(&host.fence, completed, Observation::RelayPoll, None);
+                let completed = unsafe { query_direct_fence!(&host.fence, RelayPoll, None) };
                 if completed == u64::MAX {
                     break Err(u64::MAX);
                 }
@@ -7472,7 +7519,7 @@ fn relay_worker() {
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
                 // SAFETY: the host's fence and this thread's event.
-                unsafe { wait_host_fence(&host.fence, target, event, "relay") };
+                unsafe { wait_host_fence(&host.fence, target, event, "relay", DirectSignal::default()) };
                 let fence_us = waiting.elapsed().as_micros() as u64;
                 RELAY_STATS[2].fetch_add(fence_us, Ordering::Relaxed);
                 if fence_us >= 5_000 && relay_timing() {
@@ -9545,10 +9592,10 @@ impl Host {
             Some(_) => 0,
             None => line().target,
         };
-        let wait_for_fetch = || {
+        let wait_for_fetch = |signal| {
             let waiting = fetch_fence_time.is_some().then(Instant::now);
             // SAFETY: this thread owns the fetch fence and event.
-            unsafe { wait_host_fence(&fence, sent, event, "relay fetch") };
+            unsafe { wait_host_fence(&fence, sent, event, "relay fetch", signal) };
             if let (Some(waiting), Some(elapsed)) = (waiting, fetch_fence_time) {
                 *elapsed = waiting.elapsed();
             }
@@ -9573,7 +9620,7 @@ impl Host {
                     meanwhile();
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    wait_for_fetch();
+                    wait_for_fetch(DirectSignal::default());
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -9584,11 +9631,11 @@ impl Host {
                 let after = *order;
                 drop(order);
                 self.card_sent();
-                self.signal_direct(&fence, sent, batch)?;
+                let signal = self.signal_direct(&fence, sent, batch)?;
                 meanwhile();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                wait_for_fetch();
+                wait_for_fetch(signal);
                 Ok(after)
             })()
         };
@@ -9952,9 +9999,9 @@ impl Host {
                     let batch = self.execute_direct(&[Some(list.cast()?)], DirectSource::CardBack);
                     self.card_sent();
                     *submitted += 1;
-                    self.signal_direct(&self.fence, *submitted, batch)?;
+                    let signal = self.signal_direct(&self.fence, *submitted, batch)?;
                     let was_working = working(false);
-                    wait_host_fence(&self.fence, *submitted, self.event, "card copy-back");
+                    wait_host_fence(&self.fence, *submitted, self.event, "card copy-back", signal);
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -10060,14 +10107,17 @@ impl Host {
     }
 
     #[inline]
-    unsafe fn signal_direct(&self, fence: &ID3D12Fence, value: u64, _batch: DirectBatch) -> windows::core::Result<()> {
+    unsafe fn signal_direct(&self, fence: &ID3D12Fence, value: u64, _batch: DirectBatch) -> windows::core::Result<DirectSignal> {
         #[cfg(feature = "diagnostics")]
         let begin = self.direct_queue.signal_begin(fence, value, _batch.id, _batch.returned);
         // SAFETY: the caller holds the original fence and queue alive.
         let result = unsafe { self.queue.Signal(fence, value) };
         #[cfg(feature = "diagnostics")]
-        self.direct_queue.signal_end(fence, value, begin, &result);
-        result
+        let end = self.direct_queue.signal_end(fence, value, begin, &result);
+        result.map(|()| DirectSignal {
+            #[cfg(feature = "diagnostics")]
+            end,
+        })
     }
 
     /// Probe only (`upscaler-check --combined`, `VICTORY_CHECK_SR_ASYNC=1`):
@@ -10077,7 +10127,7 @@ impl Host {
     /// settling applies: the caller keeps the list's resources alive and
     /// waits for `value` before resetting the list or releasing them. Later
     /// work on the same queue (the compositor's present) runs after it.
-    pub(crate) fn execute_unwaited(&self, list: &HostList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+    pub(crate) fn execute_unwaited(&self, list: &HostList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<DirectSignal> {
         // One sender at a time, as for every other submission to this queue.
         let _order = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         wait_sent();
@@ -10087,10 +10137,10 @@ impl Host {
             // Execution has already been submitted. Returning an error here
             // would let the caller release resources without a completion
             // marker. Use the host's fatal GPU path; do not unwind teardown.
-            if let Err(e) = self.signal_direct(fence, value, batch) {
-                fail(format_args!("combined SR: queue Signal({value}) failed after submission: {e}"));
+            match self.signal_direct(fence, value, batch) {
+                Ok(signal) => Ok(signal),
+                Err(e) => fail(format_args!("combined SR: queue Signal({value}) failed after submission: {e}")),
             }
-            Ok(())
         }
     }
 
@@ -10383,7 +10433,7 @@ impl Host {
                 {
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(Some(*submitted));
-                    unsafe { wait_host_fence(&self.fence, *submitted, self.event, "settle flights") };
+                    unsafe { wait_host_fence(&self.fence, *submitted, self.event, "settle flights", DirectSignal::default()) };
                 }
                 stood(waiting);
                 working(true);
@@ -10991,7 +11041,7 @@ impl Host {
                 && let Some((fence, value)) = card_steps::put_off::send(&self.device, &self.fence, *submitted - 1, fills)
             {
                 // SAFETY: a live fence its thread always signals.
-                let _ = unsafe { self.queue.Wait(&fence, value) };
+                let _ = unsafe { wait_on_queue!(&self.queue, &fence, value, DeferredFill) };
             }
             if !put_beside.is_empty() {
                 beside::send(&self.device, &self.queue, runs, &put_beside);
@@ -11072,16 +11122,17 @@ impl Host {
                     batch = self.execute_direct_after(compare, DirectSource::SyncCompare, batch);
                 }
                 self.card_sent();
-                if let Err(e) = self.signal_direct(&self.fence, *submitted, batch) {
-                    fail(format_args!("host submission could not be followed by a fence signal ({e})"));
-                }
+                let signal = match self.signal_direct(&self.fence, *submitted, batch) {
+                    Ok(signal) => signal,
+                    Err(e) => fail(format_args!("host submission could not be followed by a fence signal ({e})")),
+                };
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
                 working(false);
                 {
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(Some(*submitted));
-                    wait_host_fence(&self.fence, *submitted, self.event, "host submission");
+                    wait_host_fence(&self.fence, *submitted, self.event, "host submission", signal);
                 }
                 stood(started);
                 working(true);
@@ -18688,9 +18739,7 @@ impl Host {
             return true;
         }
         // SAFETY: `self.fence` lives as long as `Host`.
-        let completed = unsafe { self.fence.GetCompletedValue() };
-        #[cfg(feature = "diagnostics")]
-        direct_host::observe(&self.fence, completed, Observation::FencePoll, None);
+        let completed = unsafe { query_direct_fence!(&self.fence, FencePoll, None) };
         completed != u64::MAX && completed >= value
     }
 
@@ -19034,14 +19083,12 @@ impl Host {
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
             #[cfg(feature = "diagnostics")]
             let _fence_trace = direct_host::FenceTrace::new(&fence);
-            self.signal_direct(&fence, 1, batch).ok()?;
+            let signal = self.signal_direct(&fence, 1, batch).ok()?;
             drop(submitted);
-            let completed = fence.GetCompletedValue();
-            #[cfg(feature = "diagnostics")]
-            direct_host::observe(&fence, completed, Observation::Probe, None);
+            let completed = query_direct_fence!(&fence, Probe, None);
             if completed < 1 {
                 let event = CreateEventW(None, false, false, None).ok()?;
-                set_direct_event_and_wait(&fence, 1, event).ok()?;
+                set_direct_event_and_wait(&fence, 1, event, signal).ok()?;
             }
             let mut data = std::ptr::null_mut();
             counter.readback.Map(0, None, Some(&mut data)).ok()?;

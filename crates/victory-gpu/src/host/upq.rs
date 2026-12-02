@@ -60,6 +60,9 @@ impl Slot {
 }
 
 struct Queue {
+    // Identifies the fence as seen by the DIRECT consumer only.
+    #[cfg(feature = "diagnostics")]
+    _direct_fence: super::direct_host::FenceTrace,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     sent: u64,
@@ -83,6 +86,8 @@ fn make_queue(device: &ID3D12Device) -> Option<Queue> {
             })?;
             let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             Ok(Queue {
+                #[cfg(feature = "diagnostics")]
+                _direct_fence: super::direct_host::FenceTrace::new(&fence),
                 queue,
                 fence,
                 sent: 0,
@@ -152,7 +157,7 @@ pub(super) unsafe fn send(
             if let Err(e) = q.queue.Signal(&q.fence, q.sent) {
                 fail(format_args!("upload copy queue signal failed ({e})"));
             }
-            if let Err(e) = drawing.Wait(&q.fence, q.sent) {
+            if let Err(e) = wait_on_queue!(drawing, &q.fence, q.sent, Upload) {
                 tracing::warn!(error = %e, "upload queue GPU wait failed; waiting on CPU");
                 if let Err(e) = q.fence.SetEventOnCompletion(q.sent, HANDLE::default()) {
                     fail(format_args!("upload copy queue CPU wait failed ({e})"));

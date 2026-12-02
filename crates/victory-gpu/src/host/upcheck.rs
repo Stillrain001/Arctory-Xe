@@ -512,8 +512,8 @@ fn run(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
         let event = CreateEventW(None, false, false, None).ok()?;
         crate::host::before_send(&host.queue);
         let batch = host.execute_direct(&[Some(list.cast().ok()?)], DirectSource::UploadCheck);
-        let done = host.signal_direct(&fence, 1, batch).and_then(|()| {
-            set_direct_event_and_wait(&fence, 1, event).map(|_| ())
+        let done = host.signal_direct(&fence, 1, batch).and_then(|signal| {
+            set_direct_event_and_wait(&fence, 1, event, signal).map(|_| ())
         });
         let _ = CloseHandle(event);
         done.ok()

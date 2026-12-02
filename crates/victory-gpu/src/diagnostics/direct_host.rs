@@ -4,13 +4,13 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12CommandList, ID3D12Fence, ID3D12GraphicsCommandList};
+use windows::Win32::Graphics::Direct3D12::{ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence, ID3D12GraphicsCommandList};
 use windows::core::{Interface, Result as WindowsResult};
 
 use super::{
     CommandListIdentity, CommandListId, CommandListRecording, DirectKind, EventId, EventObject,
     ExecuteBatchId, FenceId, Journal, JournalSnapshot, Observation, Producer, QueueId,
-    RecordingGeneration, WaitOutcome,
+    QueueWaitSource, RecordingGeneration, WaitOutcome,
 };
 
 use super::recording::{RecordingState, Transition, observe_bound};
@@ -21,6 +21,7 @@ const PROBES: usize = 16;
 const DIRECT: u64 = 0;
 const NO_VALUE: u64 = 0;
 static JOURNAL: OnceLock<Option<Journal>> = OnceLock::new();
+static MAIN_QUEUE: OnceLock<(usize, QueueId)> = OnceLock::new();
 // Zero means no report. The presence bit leaves all 32 HRESULT bits intact.
 const REMOVAL_REPORTED: u64 = 1 << 32;
 static FIRST_REMOVAL: AtomicU64 = AtomicU64::new(0);
@@ -282,6 +283,12 @@ fn record_members(kind: DirectKind, batch: ExecuteBatchId, lists: &[Option<ID3D1
 pub(crate) struct QueueTrace(Option<QueueId>);
 
 impl QueueTrace {
+    pub(crate) fn bind_main(&self, queue: &ID3D12CommandQueue) {
+        if let Some(id) = self.0 {
+            let _ = MAIN_QUEUE.set((queue.as_raw() as usize, id));
+        }
+    }
+
     pub(crate) fn enabled(&self) -> bool {
         self.0.is_some()
     }
@@ -335,11 +342,12 @@ impl QueueTrace {
             [queue.get(), value, batch.map_or(NO_VALUE, ExecuteBatchId::get)])
     }
 
-    pub(crate) fn signal_end(&self, fence: &ID3D12Fence, value: u64, begin: Option<EventId>, result: &WindowsResult<()>) {
-        if let Some(queue) = self.0 {
-            publish(DirectKind::SignalEnd, fence_slot(fence).and_then(fence_object), begin,
-                [queue.get(), value, status(result)]);
-        }
+    pub(crate) fn signal_end(
+        &self, fence: &ID3D12Fence, value: u64, begin: Option<EventId>, result: &WindowsResult<()>,
+    ) -> Option<EventId> {
+        let queue = self.0?;
+        publish(DirectKind::SignalEnd, fence_slot(fence).and_then(fence_object), begin,
+            [queue.get(), value, status(result)])
     }
 
     pub(crate) fn removed(&self, hr: u32) {
@@ -360,9 +368,9 @@ impl Drop for QueueTrace {
     }
 }
 
-pub(crate) fn wait_begin(fence: &ID3D12Fence, value: u64) -> Option<EventId> {
+pub(crate) fn wait_begin(fence: &ID3D12Fence, value: u64, signal: Option<EventId>) -> Option<EventId> {
     let slot = fence_slot(fence)?;
-    publish(DirectKind::WaitBegin, fence_object(slot), None, [value, 0, 0])
+    publish(DirectKind::WaitBegin, fence_object(slot), signal, [value, super::fence::WAIT_WITH_RECEIPT, 0])
 }
 
 pub(crate) fn wait_end(fence: &ID3D12Fence, value: u64, begin: Option<EventId>, outcome: WaitOutcome, detail: u32) {
@@ -371,11 +379,49 @@ pub(crate) fn wait_end(fence: &ID3D12Fence, value: u64, begin: Option<EventId>, 
     }
 }
 
-pub(crate) fn observe(fence: &ID3D12Fence, completed: u64, source: Observation, wait: Option<EventId>) {
-    let Some(slot) = fence_slot(fence) else { return };
-    // The removal sentinel must never poison the numeric high watermark.
-    let flags = super::direct::observe_watermark(&slot.value, completed);
-    publish(DirectKind::Completion, fence_object(slot), wait, [completed, flags, source as u64]);
+pub(crate) struct CompletionCall {
+    slot: &'static Slot,
+    object: Option<EventObject>,
+    begin: Option<EventId>,
+    source: Observation,
+}
+
+pub(crate) fn completion_begin(fence: &ID3D12Fence, source: Observation, wait: Option<EventId>) -> Option<CompletionCall> {
+    let slot = fence_slot(fence)?;
+    let object = fence_object(slot);
+    let begin = publish(DirectKind::CompletionQuery, object, wait, [source as u64, 0, 0]);
+    Some(CompletionCall { slot, object, begin, source })
+}
+
+pub(crate) fn completion_end(call: Option<CompletionCall>, completed: u64) {
+    if let Some(call) = call {
+        // The removal sentinel must never poison the numeric high watermark.
+        let flags = super::direct::observe_watermark(&call.slot.value, completed);
+        publish(DirectKind::CompletionResult, call.object, call.begin, [completed, flags, call.source as u64]);
+    }
+}
+
+pub(crate) struct QueueWaitCall {
+    object: Option<EventObject>,
+    queue: QueueId,
+    begin: Option<EventId>,
+}
+
+pub(crate) fn queue_wait_begin(
+    queue: &ID3D12CommandQueue, fence: &ID3D12Fence, value: u64, source: QueueWaitSource,
+) -> Option<QueueWaitCall> {
+    let &(key, queue_id) = MAIN_QUEUE.get()?;
+    if queue.as_raw() as usize != key { return None; }
+    let object = fence_slot(fence).and_then(fence_object);
+    // No current DIRECT queue-wait site has a captured Signal receipt.
+    let begin = publish(DirectKind::QueueWaitBegin, object, None, [queue_id.get(), value, source as u64]);
+    Some(QueueWaitCall { object, queue: queue_id, begin })
+}
+
+pub(crate) fn queue_wait_end(call: Option<QueueWaitCall>, value: u64, result: &WindowsResult<()>) {
+    if let Some(call) = call {
+        publish(DirectKind::QueueWaitEnd, call.object, call.begin, [call.queue.get(), value, status(result)]);
+    }
 }
 
 #[cfg(test)]

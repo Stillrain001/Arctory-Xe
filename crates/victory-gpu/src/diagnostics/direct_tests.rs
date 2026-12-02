@@ -138,8 +138,12 @@ fn acceptance_and_later_watermark_are_reported_separately_per_fence() {
     let sample = issue(&mut p, DirectKind::Completion, fence, None, [5, 0, 3]);
     issue(&mut p, DirectKind::Completion, fence, None, [u64::MAX, 2, 3]);
     let later = journal.snapshot();
-    assert_eq!(DirectTimeline::read(&later).signal_evidence(request),
-        SignalEvidence::Observed { fence: id, target: 7, completed: 5, event: sample });
+    let timeline = DirectTimeline::read(&later);
+    assert_eq!(timeline.signal_evidence(request), SignalEvidence::Accepted { fence: id, target: 7 });
+    let fences = timeline.fences();
+    let old_query = fences.value(id, 5).next().unwrap();
+    assert_eq!(old_query.evidence, super::super::FenceEvidence::Legacy);
+    assert_eq!(old_query.end.unwrap().id(), sample);
 }
 
 #[test]

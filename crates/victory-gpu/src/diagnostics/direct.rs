@@ -30,6 +30,7 @@ kinds! {
     SignalBegin = 0x10b, SignalEnd = 0x10c,
     WaitBegin = 0x10d, WaitEnd = 0x10e, Completion = 0x10f,
     DeviceRemoved = 0x110, ExecuteMemberEnd = 0x111,
+    QueueWaitBegin = 0x112, QueueWaitEnd = 0x113, CompletionQuery = 0x114, CompletionResult = 0x115,
 }
 
 /// Values for WaitEnd word 1. Word 2 carries the original HRESULT or Win32 status.
@@ -120,6 +121,7 @@ pub enum SignalEvidence {
     Unknown,
     Failed { status: u64 },
     Accepted { fence: super::FenceId, target: u64 },
+    /// Retained for callers of the original API. Timestamp proximity no longer produces it.
     Observed { fence: super::FenceId, target: u64, completed: u64, event: EventId },
 }
 
@@ -169,7 +171,6 @@ pub struct DirectTimeline<'a> {
     signals: BTreeMap<EventId, (DiagnosticEvent, [u64; 3])>,
     returns: BTreeMap<EventId, ExecuteBatchId>,
     signal_ends: BTreeMap<EventId, (DiagnosticEvent, [u64; 3])>,
-    latest_samples: BTreeMap<super::FenceId, (DiagnosticEvent, [u64; 3])>,
 }
 
 impl<'a> DirectTimeline<'a> {
@@ -179,7 +180,6 @@ impl<'a> DirectTimeline<'a> {
         let mut signals = BTreeMap::new();
         let mut returns = BTreeMap::new();
         let mut signal_ends = BTreeMap::new();
-        let mut latest_samples: BTreeMap<super::FenceId, (DiagnosticEvent, [u64; 3])> = BTreeMap::new();
         for row in &snapshot.threads {
             for (i, event) in row.events.iter().enumerate() {
                 let Some(kind) = DirectKind::decode(event.kind) else { continue };
@@ -189,14 +189,6 @@ impl<'a> DirectTimeline<'a> {
                     DirectKind::SignalEnd => {
                         if let Some(begin) = event.related {
                             signal_ends.insert(begin, (*event, payload));
-                        }
-                    }
-                    DirectKind::Completion if payload[1] == 0 => {
-                        if let Some(EventObject::Fence(fence)) = event.object {
-                            let sample = latest_samples.entry(fence).or_insert((*event, payload));
-                            if sample.0.timestamp.ticks() < event.timestamp.ticks() {
-                                *sample = (*event, payload);
-                            }
                         }
                     }
                     _ => {}
@@ -260,7 +252,7 @@ impl<'a> DirectTimeline<'a> {
                 observed.reconcile(batch);
             }
         }
-        Self { snapshot, batches, signals, returns, signal_ends, latest_samples }
+        Self { snapshot, batches, signals, returns, signal_ends }
     }
 
     /// Return CPU API order only for non-overlapping boundaries on the same
@@ -329,8 +321,8 @@ impl<'a> DirectTimeline<'a> {
         batches
     }
 
-    /// Success only reports API acceptance. A later sample reports the
-    /// observed waterline (including a value still below the target).
+    /// Reports only the API result. Fence values, accepted wait inputs and
+    /// scoped completion observations are available through fences().
     pub fn signal_evidence(&self, request: EventId) -> SignalEvidence {
         let Some(&(begin, [q1, v1, _])) = self.signals.get(&request) else { return SignalEvidence::Unknown };
         let Some(&(end, [q2, v2, status])) = self.signal_ends.get(&request) else { return SignalEvidence::Unknown };
@@ -341,12 +333,11 @@ impl<'a> DirectTimeline<'a> {
             return SignalEvidence::Failed { status };
         }
         let Some(EventObject::Fence(fence)) = end.object else { return SignalEvidence::Unknown };
-        if let Some(&(sample, [completed, _, _])) = self.latest_samples.get(&fence)
-            && sample.timestamp.ticks() > end.timestamp.ticks()
-        {
-            return SignalEvidence::Observed { fence, target: v1, completed, event: sample.id() };
-        }
         SignalEvidence::Accepted { fence, target: v1 }
+    }
+
+    pub fn fences(&self) -> super::FenceTimeline {
+        super::FenceTimeline::read(self.snapshot)
     }
 
     pub fn records(&self, kind: DirectKind) -> impl Iterator<Item = (&DiagnosticEvent, [u64; 3])> {

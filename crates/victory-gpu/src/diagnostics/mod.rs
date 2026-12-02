@@ -6,6 +6,7 @@ mod event;
 mod identity;
 mod journal;
 mod direct;
+mod fence;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) mod direct_host;
 #[cfg(any(test, windows))]
@@ -22,6 +23,8 @@ pub use identity::{
 
 pub use journal::{Journal, JournalConfigError, Producer, PublishError, RegisterError, RollingStats};
 pub use snapshot::{JournalSnapshot, SnapshotDecodeError, ThreadInfo, ThreadSnapshot};
+
+pub use fence::{FenceEvidence, FenceOperation, FenceOperationKind, FenceResult, FenceTimeline, QueueWaitSource, SignalDependency, WaitObservation};
 
 pub use direct::{Batch, BatchMember, DirectTimeline, DirectKind, MemberEvidence, Observation, RecordingHistory, SignalEvidence, WaitOutcome};
 #[cfg(all(windows, feature = "diagnostics"))]
