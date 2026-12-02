@@ -55,6 +55,11 @@ pub fn direct_device_removed_hresult() -> Option<u32> {
     (value & REMOVAL_REPORTED != 0).then_some(value as u32)
 }
 
+/// Live retention counters, queried by an explicit consumer.
+pub fn direct_rolling_stats() -> Option<super::RollingStats> {
+    journal().map(Journal::rolling_stats)
+}
+
 pub fn snapshot_direct_queue() -> Option<JournalSnapshot> {
     journal().map(Journal::snapshot)
 }
@@ -250,7 +255,7 @@ impl QueueTrace {
             if !crate::asked_for!("VICTORY_DIRECT_JOURNAL") {
                 return None;
             }
-            match Journal::new(LANES, SLOTS) {
+            match Journal::new_rolling(LANES, SLOTS) {
                 Ok(journal) => Some(journal),
                 Err(error) => {
                     tracing::warn!(?error, "could not allocate DIRECT journal");
