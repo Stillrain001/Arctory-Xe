@@ -13,6 +13,10 @@ pub(crate) mod direct_host;
 mod recording;
 mod snapshot;
 
+#[cfg(windows)]
+pub use clock::{session, qpc_frequency};
+#[cfg(windows)]
+pub(crate) use clock::qpc;
 pub use clock::{ClockSource, TimeUnit, Timestamp};
 pub use event::{DiagnosticEvent, EventDecodeError, EventKind, EventObject};
 pub use identity::{

@@ -39,6 +39,8 @@ pub(crate) fn read_back(
     texture: &ID3D12Resource,
     sub: u32,
 ) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+    #[cfg(feature = "diagnostics")]
+    let recording = crate::timeline::correlation::Interval::begin("ReadbackBegin", "ReadbackEnd", u64::from(sub));
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut total = 0;
     // SAFETY: a live texture; outputs for one subresource.
@@ -101,6 +103,8 @@ pub(crate) fn read_back(
             },
         };
         list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        #[cfg(feature = "diagnostics")]
+        recording.finish(total);
         Some((buffer, footprint))
     }
 }

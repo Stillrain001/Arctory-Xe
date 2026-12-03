@@ -303,7 +303,11 @@ fn retry_if(
     if crate::memguard::deferred() || !enabled || !lacks(code).is_empty() {
         return None;
     }
+    #[cfg(feature = "diagnostics")]
+    let op = crate::timeline::correlation::Interval::begin("DriverPsoCreateBegin", "DriverPsoCreateEnd", 1);
     let made = create();
+    #[cfg(feature = "diagnostics")]
+    op.finish(made.as_ref().err().map_or(0, |e| e.code().0 as u32 as u64));
     retried(shaders, &made);
     made.ok()
 }

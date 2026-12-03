@@ -34,6 +34,9 @@ use super::host::{GraphicsState, HostPipeline};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
+    // Read and replaced under the existing QUEUE lock, once per fresh enqueue.
+    #[cfg(feature = "diagnostics")]
+    origin: [AtomicU64; 3],
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
@@ -363,6 +366,8 @@ impl Pending {
             long,
             shaders,
             graphics,
+            #[cfg(feature = "diagnostics")]
+            origin: Default::default(),
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             was_unasked: AtomicBool::new(false),
@@ -392,10 +397,41 @@ impl Pending {
         (self.screen || self.character || (self.graphics.is_some() && wait_all())) && screens_first()
     }
 
+    #[cfg(feature = "diagnostics")]
+    fn note_key(&self) {
+        use crate::timeline::correlation::{active, mark};
+        if active() && let Ok(key) = u128::from_str_radix(&self.key, 16) {
+            mark("PsoKey", (key >> 64) as u64, key as u64);
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn request(&self) -> crate::timeline::correlation::Scope {
+        use crate::timeline::correlation::{Context, active, mark};
+        let scope = Context::request().enter();
+        if active() {
+            mark("PsoRequest", 0, 0);
+            self.note_key();
+            match self.made.get() {
+                Some(Some(_)) => mark("PsoMemoryHit", 0, 0),
+                Some(None) => mark("PsoCachedFailure", 0, 0),
+                None => mark("PsoMemoryMiss", 0, 0),
+            }
+        }
+        scope
+    }
+
     fn make(&self) {
         self.make_with(|driver_oom| {
             let began = Instant::now();
+            #[cfg(feature = "diagnostics")]
+            let build = {
+                self.note_key();
+                crate::timeline::correlation::Interval::begin("PsoBuildBegin", "PsoBuildEnd", 0)
+            };
             let made = HostPipeline::build(&self.shaders, self.graphics.as_deref(), Some(driver_oom));
+            #[cfg(feature = "diagnostics")]
+            build.finish(u64::from(made.is_some()));
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
         });
@@ -403,7 +439,11 @@ impl Pending {
 
     fn make_with(&self, build: impl FnOnce(&mut bool) -> Option<HostPipeline>) {
         {
+            #[cfg(feature = "diagnostics")]
+            let acquire = crate::timeline::correlation::Interval::begin("PsoBuildLockBegin", "PsoBuildLockEnd", 0);
             let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(feature = "diagnostics")]
+            acquire.finish(0);
             if self.made.get().is_none() && self.retry_blocked() {
                 // A queued worker or synchronous caller may arrive after another
                 // has deferred this same object. Release the queue entry as well.
@@ -634,6 +674,8 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    #[cfg(feature = "diagnostics")]
+    let _request = p.request();
     if p.left_out.is_some() {
         LEFT_OUT.fetch_add(1, Ordering::Relaxed);
         return None;
@@ -677,6 +719,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// returns `None` at once, for a draw that has another pipeline to fall back
 /// on meanwhile.
 pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    #[cfg(feature = "diagnostics")]
+    let _request = p.request();
     if p.left_out.is_some() {
         return None;
     }
@@ -815,6 +859,8 @@ fn compute_waits() -> bool {
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
+    #[cfg(feature = "diagnostics")]
+    let _request = p.request();
     if p.left_out.is_some() {
         return false;
     }
@@ -1069,7 +1115,12 @@ fn wait_for_pipeline(p: &Pending, started: Instant, budget: Duration) -> bool {
             return true;
         }
         let _span = crate::timeline::span("wait for demanded pipeline");
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+        #[cfg(feature = "diagnostics")]
+        let blocked = crate::timeline::correlation::Interval::begin("PsoWaitBegin", "PsoWaitEnd", rest.as_micros() as u64);
+        let (guard, _status) = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner());
+        held = guard;
+        #[cfg(feature = "diagnostics")]
+        blocked.finish(u64::from(_status.timed_out()));
     }
     false
 }
@@ -1608,6 +1659,17 @@ fn start(p: &Arc<Pending>, priority: u8) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::timeline::correlation::{self, Context};
+                let mut source = correlation::current();
+                if source.request == 0 { source = Context::request(); }
+                for (slot, v) in p.origin.iter().zip([source.logical, source.present, source.request]) {
+                    slot.store(v, Ordering::Relaxed);
+                }
+                let _scope = source.enter();
+                correlation::mark("PsoEnqueue", priority as u64, 0);
+            }
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
         // (One woken could be a worker that takes passes over the screen
@@ -1651,13 +1713,24 @@ fn asked_workers() -> usize {
     })
 }
 
-fn next(screens_only: bool, asked_only: bool) -> Arc<Pending> {
+struct WorkerJob {
+    pipeline: Arc<Pending>,
+    #[cfg(feature = "diagnostics")]
+    source: crate::timeline::correlation::Context,
+}
+
+fn next(screens_only: bool, asked_only: bool) -> WorkerJob {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let quiet = quiet_slow_limit() > slow_limit();
         let cap = if quiet { queue.slow_cap() } else { slow_limit() };
         if let Some(p) = queue.pop_in(screens_only, asked_only, cap) {
-            return p;
+            #[cfg(feature = "diagnostics")]
+            let source = {
+                let [logical, present, request] = p.origin.each_ref().map(|slot| slot.load(Ordering::Relaxed));
+                crate::timeline::correlation::Context { logical, present, request }
+            };
+            return WorkerJob { pipeline: p, #[cfg(feature = "diagnostics")] source };
         }
         if quiet {
             // (Woken again after QUIET: the slow list's limit can have risen.)
@@ -1734,7 +1807,12 @@ fn workers() -> bool {
                         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                     };
                     loop {
-                        let p = next(screens_only, asked_only);
+                        let job = next(screens_only, asked_only);
+                        #[cfg(feature = "diagnostics")]
+                        let _source = job.source.enter();
+                        #[cfg(feature = "diagnostics")]
+                        crate::timeline::correlation::mark("PsoDequeued", 0, 0);
+                        let p = job.pipeline;
                         // Set at every pipeline: a waiting draw may have
                         // raised this thread during the last one ([`boost`]).
                         p.maker.store(me, Ordering::SeqCst);

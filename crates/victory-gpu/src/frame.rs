@@ -311,6 +311,12 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        #[cfg(all(windows, feature = "diagnostics"))]
+        {
+            use crate::timeline::correlation::{Context, mark};
+            let _origin = Context::token(frame).enter();
+            mark("FrameBegin", frame, 0);
+        }
         pace::begun();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.

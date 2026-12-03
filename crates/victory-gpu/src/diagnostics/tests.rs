@@ -133,8 +133,10 @@ fn replacement_backing_keeps_the_resource_id_but_not_the_generation() {
 #[test]
 fn timestamp_is_monotonic_within_and_across_threads() {
     let first = Timestamp::now();
-    assert_eq!(first.source(), ClockSource::ProcessInstant);
-    assert_eq!(first.unit(), TimeUnit::Nanoseconds);
+    #[cfg(windows)]
+    assert_eq!((first.source(), first.unit()), (ClockSource::Qpc, TimeUnit::CounterTicks));
+    #[cfg(not(windows))]
+    assert_eq!((first.source(), first.unit()), (ClockSource::ProcessInstant, TimeUnit::Nanoseconds));
     let last = thread::spawn(move || {
         let mut previous = first.ticks();
         for _ in 0..1024 {

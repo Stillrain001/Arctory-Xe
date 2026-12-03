@@ -1419,6 +1419,10 @@ fn work(scheduler: &'static Scheduler) {
         drop(lanes);
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
+        #[cfg(feature = "diagnostics")]
+        let _source = job.note.source.enter();
+        #[cfg(feature = "diagnostics")]
+        victory_gpu::timeline::correlation::mark("DStorageStart", job.lane, job.seq);
         let reading = victory_gpu::timeline::span("streaming: a request");
         // With `staging_next`, the staging goes back once the source is
         // read; the rest of the request still runs on this worker.
@@ -1435,6 +1439,11 @@ fn work(scheduler: &'static Scheduler) {
         });
         if released {
             job.staging = 0;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            victory_gpu::timeline::correlation::mark("DStorageResult", result.as_ref().err().map_or(0, |hr| *hr as u32 as u64), 0);
+            victory_gpu::timeline::correlation::mark("DStorageDone", job.lane, job.seq);
         }
         reading.end();
         walls_request(&job.request, &result, started);
@@ -1629,6 +1638,11 @@ impl Lanes {
             self.next_seq += 1;
             match command {
                 Command::Read(mut read) => {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let _source = read.note.source.enter();
+                        victory_gpu::timeline::correlation::mark("DStorageSubmit", id, seq);
+                    }
                     read.note.submitted(&read.request, early);
                     lane.reads.push_back((seq, read));
                 }
@@ -1939,6 +1953,8 @@ fn trace() -> u8 {
 /// `early`.
 #[derive(Clone, Copy, Default)]
 struct Note {
+    #[cfg(feature = "diagnostics")]
+    source: victory_gpu::timeline::correlation::Context,
     enqueued: Option<std::time::Instant>,
     at_enqueue: u64,
     submitted: Option<std::time::Instant>,
@@ -2147,6 +2163,15 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
         return;
     };
     let note = Note::enqueued(&request);
+    #[cfg(feature = "diagnostics")]
+    let note = {
+        use victory_gpu::timeline::correlation::{Context, mark};
+        let source = Context::request();
+        let _scope = source.enter();
+        mark("DStorageEnqueue", u64::from(request.source_size), request.options);
+        mark("DStorageRange", request.offset, u64::from(request.destination_size));
+        Note { source, ..note }
+    };
     queue(this, Command::Read(Read::new(request, note)));
 }
 

@@ -3297,3 +3297,71 @@ void main(uint3 tid : SV_DispatchThreadID) {
         POOL.lock().unwrap().push(own);
     }
 }
+
+
+// RUN83/P0-E：跨代资源状态模型（纯 CPU，验证 barrier 的 before/after 闭环）。
+#[cfg(test)]
+mod state_model {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum St { Common, CopyDest, CopySource }
+
+    // Model the resource state across levels of one execution batch.
+    fn record(st: &mut St, reads: bool, writes: bool) -> Result<(), &'static str> {
+        if reads {
+            if !matches!(st, St::Common | St::CopySource) {
+                return Err("invalid copy source state");
+            }
+            *st = if writes { St::CopyDest } else { St::Common };
+        }
+        if writes {
+            if !matches!(st, St::Common | St::CopyDest) {
+                return Err("invalid copy destination state");
+            }
+            *st = St::Common;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn first_use_is_common_and_legal() {
+        let mut s = St::Common;                    // uav_buffer_now 创建即 COMMON
+        assert!(record(&mut s, true, true).is_ok());
+        assert_eq!(s, St::Common);
+    }
+
+    #[test]
+    fn two_generations_read_then_write_the_same_resource() {
+        let mut s = St::Common;
+        assert!(record(&mut s, true, true).is_ok());
+        assert!(record(&mut s, true, true).is_ok());
+        assert_eq!(s, St::Common);
+    }
+
+    #[test]
+    fn gen1_both_gen2_read_only() {
+        let mut s = St::Common;
+        assert!(record(&mut s, true, true).is_ok());
+        assert!(record(&mut s, true, false).is_ok());  // 第 2 代只读
+        assert_eq!(s, St::Common);
+    }
+
+    #[test]
+    fn gen1_both_gen2_write_only() {
+        let mut s = St::Common;
+        assert!(record(&mut s, true, true).is_ok());
+        assert!(record(&mut s, false, true).is_ok());  // 第 2 代只写
+        assert_eq!(s, St::Common);
+    }
+
+    #[test]
+    fn read_only_and_write_only_untouched_by_both_logic() {
+        assert!(record(&mut St::CopyDest, true, false).is_err());
+        assert!(record(&mut St::CopySource, false, true).is_err());
+        let mut r = St::Common;
+        assert!(record(&mut r, true, false).is_ok());
+        assert_eq!(r, St::Common);                     // 只读：收尾 common
+        let mut w = St::Common;
+        assert!(record(&mut w, false, true).is_ok());
+        assert_eq!(w, St::Common);                     // 只写：收尾 common
+    }
+}

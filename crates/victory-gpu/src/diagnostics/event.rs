@@ -61,6 +61,7 @@ pub enum EventDecodeError {
     InvalidKind,
     UnknownClockSource(u8),
     UnknownTimeUnit(u8),
+    InvalidClockUnit,
     NonzeroReservedByte,
     InvalidEventId,
     InvalidThreadId,
@@ -142,12 +143,17 @@ impl DiagnosticEvent {
         let kind = EventKind::from_code(u16::from_le_bytes([bytes[2], bytes[3]])).ok_or(InvalidKind)?;
         let source = match bytes[4] {
             1 => ClockSource::ProcessInstant,
+            2 => ClockSource::Qpc,
             other => return Err(UnknownClockSource(other)),
         };
         let unit = match bytes[5] {
             1 => TimeUnit::Nanoseconds,
+            2 => TimeUnit::CounterTicks,
             other => return Err(UnknownTimeUnit(other)),
         };
+        if (source == ClockSource::Qpc) != (unit == TimeUnit::CounterTicks) {
+            return Err(InvalidClockUnit);
+        }
         if bytes[7] != 0 {
             return Err(NonzeroReservedByte);
         }

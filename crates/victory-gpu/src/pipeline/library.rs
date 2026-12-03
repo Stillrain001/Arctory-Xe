@@ -957,6 +957,14 @@ pub(crate) fn pipeline(
     if named {
         return Err(windows::core::Error::new(windows::Win32::Foundation::E_ABORT, "named only"));
     }
+    let create = || {
+        #[cfg(feature = "diagnostics")]
+        let span = crate::timeline::correlation::Interval::begin("DriverPsoCreateBegin", "DriverPsoCreateEnd", 0);
+        let result = create();
+        #[cfg(feature = "diagnostics")]
+        span.finish(result.as_ref().err().map_or(0, |e| e.code().0 as u32 as u64));
+        result
+    };
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         // The driver's compiler takes gigabytes for a big program, and where
@@ -983,11 +991,15 @@ pub(crate) fn pipeline(
             let held = began.elapsed();
             let during_save = SAVING.load(Ordering::Relaxed);
             let _call = call("load", name);
+            #[cfg(feature = "diagnostics")]
+            let span = crate::timeline::correlation::Interval::begin("PsoLibraryLoadBegin", "PsoLibraryLoadEnd", 0);
             let loaded = if shard_count() > 1 {
                 load_sharded(library, PCWSTR(wide.as_ptr()), name, load)
             } else {
                 load(&library.library, PCWSTR(wide.as_ptr()))
             };
+            #[cfg(feature = "diagnostics")]
+            span.finish(loaded.as_ref().err().map_or(0, |e| e.code().0 as u32 as u64));
             (loaded, named, held, during_save)
         };
         // The load read the library's file (see `trim`).

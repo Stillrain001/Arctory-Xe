@@ -196,7 +196,11 @@ fn publish(
         }
         slot.as_mut().map(|p| p.direct(kind, object, related, payload))
     }) {
-        Ok(Some(result)) => result.ok(),
+        Ok(Some(result)) => {
+            let event = result.ok()?;
+            crate::timeline::correlation::mark("DirectJournalEvent", event.get(), kind as u64);
+            Some(event)
+        }
         _ => {
             journal.note_unregistered();
             None
@@ -266,6 +270,112 @@ static LISTS: Table<8192> = Table::new();
 static FENCES: Table<256> = Table::new();
 const OPEN: u64 = 1;
 
+/// RUN83 诊断：跨 CommandList 连续写同一资源的计数（**仅诊断**）。
+///
+/// 资源身份用 `Arc::as_ptr`，但**只在其 Arc 存活期间有效**：
+/// 记录里同时保存 `Weak<Shadow>`；每次访问先 `upgrade()`，
+/// 失败即说明原对象已释放，立即清理该记录——**避免把裸指针当永久 ID**。
+/// **不额外增强引用**（`Weak` 不延长生产资源生命周期）。
+pub(crate) mod cross_list {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+    use crate::shadow::Shadow;
+
+    struct Record {
+        weak: Weak<Shadow>,
+        list_id: u64,
+        generation: u64,
+        queue: u32,
+    }
+
+    struct State {
+        last: Mutex<HashMap<usize, Record>>,
+        total: AtomicU64,
+        hits_same_list: AtomicU64,
+        hits_same_queue: AtomicU64,
+        hits_diff_queue: AtomicU64,
+        reborn: AtomicU64,
+        resources: AtomicU64,
+        expired_cleaned: AtomicU64,
+    }
+
+    static STATE: OnceLock<State> = OnceLock::new();
+
+    fn state() -> &'static State {
+        STATE.get_or_init(|| State {
+            last: Mutex::new(HashMap::new()),
+            total: AtomicU64::new(0),
+            hits_same_list: AtomicU64::new(0),
+            hits_same_queue: AtomicU64::new(0),
+            hits_diff_queue: AtomicU64::new(0),
+            reborn: AtomicU64::new(0),
+            resources: AtomicU64::new(0),
+            expired_cleaned: AtomicU64::new(0),
+        })
+    }
+
+    /// 记录一次"本 list 写入资源 X"。`weak` 用于生命周期验证。
+    pub(crate) fn note_write(shadow: &std::sync::Arc<Shadow>, list: (u64, u64), queue: u32) {
+        let st = state();
+        st.total.fetch_add(1, Ordering::Relaxed);
+        let key = Arc::as_ptr(shadow) as usize;
+        let mut map = st.last.lock().unwrap_or_else(|e| e.into_inner());
+        // 生命周期验证：原对象已释放 → 清理（防止地址复用误关联）
+        if let Some(rec) = map.get(&key) {
+            if rec.weak.upgrade().is_none() {
+                map.remove(&key);
+                st.expired_cleaned.fetch_add(1, Ordering::Relaxed);
+                st.reborn.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        match map.get(&key) {
+            Some(rec) if rec.list_id == list.0 && rec.generation == list.1 => {
+                st.hits_same_list.fetch_add(1, Ordering::Relaxed);      // 同一 List
+            }
+            Some(rec) if rec.queue == queue => {
+                st.hits_same_queue.fetch_add(1, Ordering::Relaxed);     // 同 Queue 跨 List
+            }
+            Some(_) => {
+                st.hits_diff_queue.fetch_add(1, Ordering::Relaxed);     // 异 Queue 跨 List
+            }
+            None => {
+                st.resources.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        map.insert(key, Record { weak: Arc::downgrade(shadow), list_id: list.0, generation: list.1, queue });
+    }
+
+    /// 聚合输出（每帧率行一次；**区间值**——读数后清零，与其它诊断行一致）。
+    pub(crate) fn summary() -> Option<String> {
+        let st = state();
+        let t = st.total.swap(0, Ordering::Relaxed);
+        Some(format!(
+            "cross-list: total={} same_list={} same_queue={} diff_queue={} resources={} reborn={} expired_cleaned={}",
+            t,
+            st.hits_same_list.swap(0, Ordering::Relaxed),
+            st.hits_same_queue.swap(0, Ordering::Relaxed),
+            st.hits_diff_queue.swap(0, Ordering::Relaxed),
+            st.resources.swap(0, Ordering::Relaxed),
+            st.reborn.swap(0, Ordering::Relaxed),
+            st.expired_cleaned.swap(0, Ordering::Relaxed),
+        ))
+    }
+
+    /// 测试辅助：重置。
+    #[cfg(test)]
+    pub(crate) fn reset_for_tests() {
+        let st = state();
+        {
+            st.last.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            for a in [&st.total, &st.hits_same_list, &st.hits_same_queue, &st.hits_diff_queue, &st.resources, &st.reborn, &st.expired_cleaned] {
+                a.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 pub(crate) struct ListTrace(Option<Lease>);
 
 fn list_object(slot: &Slot, value: u64) -> Option<EventObject> {
@@ -276,6 +386,18 @@ fn list_object(slot: &Slot, value: u64) -> Option<EventObject> {
 }
 
 impl ListTrace {
+    /// RUN83 诊断：列表的稳定身份（id + 单调 generation）。
+    /// **仅用于诊断关联**，不参与任何资源状态判断或 Barrier 决策。
+    pub(crate) fn identity(&self) -> Option<(u64, u64)> {
+        let lease = self.0.as_ref()?;
+        let slot = lease.0;
+        let id = slot.id.load(std::sync::atomic::Ordering::Relaxed);
+        // `value` 的高位是 generation（见 `list_object`：value >> 2）。
+        let value = slot.value.load(std::sync::atomic::Ordering::Relaxed);
+        let generation = value >> 2;   // 与 `list_object` 相同：高位即 generation
+        Some((id, generation))
+    }
+
     pub(crate) fn new(list: &ID3D12GraphicsCommandList) -> Self {
         Self::with_dred_number(list, None)
     }

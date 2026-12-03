@@ -97,7 +97,7 @@ fn disk_full_and_name_collision_allow_retry_without_consuming_events() {
     let saved_fields = fs::read_to_string(saved.join("metadata.txt")).unwrap();
     assert!(saved_fields.contains("rolling_retained=5\n"));
     assert!(saved_fields.contains("first_device_removed_hresult_valid=false\n"));
-    assert!(saved_fields.contains("after_frozen_read_ns="));
+    assert!(saved_fields.contains("after_frozen_read_qpc="));
     assert!(saved.join("complete").is_file());
     assert!(!failed.join("complete").exists());
     assert_eq!(journal.drain(), first.snapshot);

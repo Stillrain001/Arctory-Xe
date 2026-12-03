@@ -388,7 +388,12 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
             Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
         };
         emit::with_program(&hash[..16], || {
+            #[cfg(all(windows, feature = "diagnostics"))]
+            let span = crate::timeline::correlation::Interval::begin("ShaderTranslationBegin", "ShaderTranslationEnd",
+                if crate::timeline::correlation::active() { u64::from_str_radix(&hash[..16], 16).unwrap_or(0) } else { 0 });
             let out = if masked { emit::with_pixel_mask(run) } else { run() };
+            #[cfg(all(windows, feature = "diagnostics"))]
+            span.finish(u64::from(out.is_ok()));
             // (The programs still held to their header's LDS size, to find the face ones
             // missing from the exempt list.)
             #[cfg(feature = "diagnostics")]

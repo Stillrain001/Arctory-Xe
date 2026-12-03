@@ -487,15 +487,23 @@ pub(crate) fn ahead() -> bool {
 /// Saves frame `frame`, read back into `buffer`, once submission `flown` has
 /// finished (0: it has).
 pub(crate) fn save_after(frame: u64, buffer: ID3D12Resource, footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT, flown: u64) {
-    type Job = (u64, ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u64);
+    use crate::timeline::correlation::{Context, Interval};
+    type Job = (u64, ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u64, Context);
+    let source = crate::timeline::correlation::current();
+    let wait = |flown| {
+        let op = Interval::begin("ReadbackWaitBegin", "ReadbackWaitEnd", flown);
+        while crate::host::submissions().1 < flown {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        op.finish(0);
+    };
     static THREAD: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Job>>> = std::sync::OnceLock::new();
-    let to = THREAD.get_or_init(|| {
+    let to = THREAD.get_or_init(move || {
         let (to, from) = std::sync::mpsc::channel::<Job>();
         let saver = move || {
-            while let Ok((frame, buffer, footprint, flown)) = from.recv() {
-                while crate::host::submissions().1 < flown {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
+            while let Ok((frame, buffer, footprint, flown, source)) = from.recv() {
+                let _source = source.enter();
+                wait(flown);
                 save_read_back(frame, &buffer, &footprint);
             }
         };
@@ -503,12 +511,10 @@ pub(crate) fn save_after(frame: u64, buffer: ID3D12Resource, footprint: D3D12_PL
     });
     match to {
         Some(to) => {
-            let _ = to.send((frame, buffer, footprint, flown));
+            let _ = to.send((frame, buffer, footprint, flown, source));
         }
         None => {
-            while crate::host::submissions().1 < flown {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+            wait(flown);
             save_read_back(frame, &buffer, &footprint);
         }
     }

@@ -265,6 +265,8 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
                 state.waited += 1;
                 state.waited_ms += began.elapsed().as_millis() as u64;
             }
+            #[cfg(feature = "diagnostics")]
+            crate::timeline::correlation::mark("CompileGateAllowed", id, u64::from(waited));
             return Some(Permit { id });
         }
         // Under the soft floor of free physical memory a compile waits for
@@ -284,13 +286,20 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
             }
             state.deferred += 1;
             drop(state);
+            #[cfg(feature = "diagnostics")]
+            crate::timeline::correlation::mark("CompileGateDeferred", verdict as u64, u64::from(waited));
             crate::memguard::refuse_compile(name, verdict, figures);
             return None;
         }
         waited = true;
         // Woken when a compile ends; looked at again after a short while in
         // any case (other programs on the PC come and go).
-        state = g.changed.wait_timeout(state, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
+        #[cfg(feature = "diagnostics")]
+        let wait = crate::timeline::correlation::Interval::begin("CompileGateWaitBegin", "CompileGateWaitEnd", verdict as u64);
+        let (guard, _status) = g.changed.wait_timeout(state, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner());
+        state = guard;
+        #[cfg(feature = "diagnostics")]
+        wait.finish(u64::from(_status.timed_out()));
     }
 }
 

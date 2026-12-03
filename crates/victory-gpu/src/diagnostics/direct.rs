@@ -384,8 +384,8 @@ impl<'a> DirectTimeline<'a> {
             let _ = writeln!(out, "thread={} tid={:?} events={} full_drops={} interrupted={} exited={}",
                 row.thread.id.get(), row.thread.os_tid, row.events.len(), row.dropped_full, row.incomplete_at_freeze, row.exited);
             for (i, e) in row.events.iter().enumerate() {
-                let _ = writeln!(out, "  event={} time_ns={} kind={:?}/{} subject={:?} related={:?} words={:?}",
-                    e.id().get(), e.timestamp.ticks(), DirectKind::decode(e.kind), e.kind.code(),
+                let _ = writeln!(out, "  event={} ticks={} clock={:?}/{:?} kind={:?}/{} subject={:?} related={:?} words={:?}",
+                    e.id().get(), e.timestamp.ticks(), e.timestamp.source(), e.timestamp.unit(), DirectKind::decode(e.kind), e.kind.code(),
                     e.object, e.related, row.payload(i));
                 if DirectKind::decode(e.kind) == Some(DirectKind::SignalBegin) {
                     let batches = self.linked_batches(e.id());
