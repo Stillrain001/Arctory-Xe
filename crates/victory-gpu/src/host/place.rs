@@ -649,8 +649,13 @@ impl HostList {
                 unsafe { wait_for_all(host, self) };
             }
         } else {
-            // SAFETY: an open list.
-            unsafe { wait_for_all(host, self) };
+            // SAFETY: each successful branch above copied into this live buffer.
+            unsafe {
+                crate::barstat::rb(&self.list, &[transition(
+                    &to.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON,
+                )]);
+                wait_for_all(host, self);
+            }
         }
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -936,9 +941,14 @@ mod tests {
     #[test]
     fn place_constant_reads_what_place_copy_wrote() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let debug_requested = cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DEBUG");
         let Some(host) = super::host() else {
+            assert!(!debug_requested, "D3D12 host required for the requested Debug Layer run");
             return;
         };
+        if debug_requested {
+            assert!(host.messages.is_some(), "D3D12 InfoQueue required for the requested Debug Layer run");
+        }
         const LEN: usize = 64 << 10;
         // SAFETY: fresh 64 KiB page-aligned allocation for the test.
         let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
@@ -953,9 +963,20 @@ mod tests {
             }
         }
         crate::shadow::register(0x501a_ce01, base as u64, LEN as u64);
-        let _shadow = crate::shadow::find(dst as u64, 512).expect("shadow for registered range");
+        let shadow = crate::shadow::find(dst as u64, 512).expect("shadow for registered range");
         let list = host.new_list().unwrap();
         assert!(list.place_copy(dst, src, 512));
+        // After the copy, another use may establish a combined read state.
+        // place_constant must accept it without assuming COPY_SOURCE alone.
+        if !(super::narrow_place() && super::enhanced_barriers(host)) {
+            // SAFETY: the destination is live and place_copy returned it to COMMON.
+            unsafe {
+                crate::barstat::rb(&list.list, &[super::transition(
+                    &shadow.buffer, super::D3D12_RESOURCE_STATE_COMMON,
+                    super::D3D12_RESOURCE_STATE_COPY_SOURCE | super::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+            }
+        }
         // Partial overlap or disjoint ranges must bail out cleanly.
         assert!(list.place_constant(dst - 16, 64).is_none());
         assert!(list.place_constant(dst + 480, 64).is_none());

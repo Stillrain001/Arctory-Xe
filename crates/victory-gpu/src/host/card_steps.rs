@@ -1058,8 +1058,10 @@ fn record(
     let both = |b: &ID3D12Resource| dests.iter().any(|d| d.as_raw() == b.as_raw());
     let constants = source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
     let mut barriers = vec![transition(between, dest, constants)];
+    // End the reads in COPY_DEST for buffers written by this level.
+    // Return all endpoints to COMMON before the next level.
     barriers.extend(sources.iter().map(|b| transition(b, source, if both(b) { dest } else { common })));
-    let done: Vec<D3D12_RESOURCE_BARRIER> = dests.iter().map(|b| transition(b, dest, common)).collect();
+    let done: Vec<_> = dests.iter().map(|b| transition(b, dest, common)).collect();
     // SAFETY: an open list; live buffers, and the callers' ranges lie in
     // them. The buffers start in the common state (the list is the first of
     // its call) and are promoted by their first use.
@@ -2634,9 +2636,14 @@ mod tests {
     /// the buffers are usable in the lists that follow in the same call.
     #[test]
     fn the_card_copies_what_is_recorded() {
+        let debug_requested = cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DEBUG");
         let Some(host) = host() else {
-            return; // no host GPU
+            assert!(!debug_requested, "D3D12 host required for the requested Debug Layer run");
+            return;
         };
+        if debug_requested {
+            assert!(host.messages.is_some(), "D3D12 InfoQueue required for the requested Debug Layer run");
+        }
         let (a, a_data) = host.shared_buffer(1 << 16).unwrap();
         let (b, b_data) = host.shared_buffer(1 << 16).unwrap();
         // SAFETY: mappings of 64 KiB.
@@ -2657,6 +2664,8 @@ mod tests {
         );
         // A level behind it, of what it wrote.
         record(None, &own.list.list, &own.between, &[(&b, 77, 2048, 7)], &[(&b, 1077, 2048, 7)]);
+        // A previously read-and-written buffer is a write-only destination.
+        record(None, &own.list.list, &own.between, &[(&b, 1077, 2304, 7)], &[(&a, 8192, 2304, 7)]);
         own.list.close();
         // A list behind it that uses the buffers in other ways.
         let next = host.new_list().unwrap();
@@ -2674,12 +2683,14 @@ mod tests {
         assert_eq!(a_bytes[33..133], was[2000..2100]);
         assert_eq!(b_bytes[77..84], was[5001..5008]);
         assert_eq!(b_bytes[1077..1084], was[5001..5008]);
+        assert_eq!(a_bytes[8192..8199], was[5001..5008]);
         assert_eq!(b_bytes[4096..4196], was[2000..2100]);
         // SAFETY: a mapping of 64 KiB.
         assert_eq!(unsafe { std::slice::from_raw_parts(out_data, 4) }, &was[9..13]);
         assert!(b_bytes[..77].iter().all(|&x| x == 0xee));
         a_bytes[2000..2100].copy_from_slice(&was[2000..2100]);
         a_bytes[33..133].copy_from_slice(&was[33..133]);
+        a_bytes[8192..8199].copy_from_slice(&was[8192..8199]);
         assert_eq!(a_bytes, &was[..]);
         // As the landing does: its next use records anew.
         POOL.lock().unwrap().push(own);
