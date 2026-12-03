@@ -269,6 +269,30 @@ impl<'a> DirectTimeline<'a> {
         else { None }
     }
 
+    /// Recording candidates for a HostList's DRED debug name. Lifecycle
+    /// sidecar word 2 stores the assigned number plus one; zero is absent
+    /// (including legacy archives). Create, successful Reset and successful
+    /// Close can each supply the alias. A name alone cannot identify which
+    /// of several generations a DRED breadcrumb node describes.
+    pub fn dred_recordings(&self, number: u32) -> Vec<CommandListRecording> {
+        let encoded = u64::from(number) + 1;
+        let mut found = BTreeMap::new();
+        for (kind, check) in [
+            (DirectKind::CommandListCreated, [None, Some(1)]),
+            (DirectKind::ResetEnd, [Some(0), Some(1)]),
+            (DirectKind::Closed, [Some(0), None]),
+        ] {
+            for (event, words) in self.records(kind) {
+                if words[2] == encoded && check.iter().zip(words).all(|(expected, word)| expected.is_none_or(|n| n == word))
+                    && let Some(EventObject::CommandList(recording)) = event.object
+                {
+                    found.insert((recording.id, recording.generation), recording);
+                }
+            }
+        }
+        found.into_values().collect()
+    }
+
     /// Lists available lifecycle records and independently verified submits
     /// of an exact object/generation pair. Batch IDs identify calls, not order.
     pub fn recording_history(&self, recording: CommandListRecording) -> RecordingHistory<'_> {

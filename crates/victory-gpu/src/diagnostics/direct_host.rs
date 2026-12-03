@@ -208,12 +208,13 @@ struct Slot {
     key: AtomicUsize,
     id: AtomicU64,
     value: AtomicU64,
+    dred_number: AtomicU64,
     recording: RecordingState,
 }
 
 impl Slot {
     const fn empty() -> Self {
-        Self { key: AtomicUsize::new(0), id: AtomicU64::new(0), value: AtomicU64::new(0), recording: RecordingState::empty() }
+        Self { key: AtomicUsize::new(0), id: AtomicU64::new(0), value: AtomicU64::new(0), dred_number: AtomicU64::new(0), recording: RecordingState::empty() }
     }
 }
 
@@ -230,13 +231,14 @@ impl<const N: usize> Table<N> {
         (0..PROBES).map(move |i| &self.0[(start.wrapping_add(i)) & (N - 1)])
     }
 
-    fn insert(&'static self, key: usize, id: u64, value: u64) -> Option<Lease> {
+    fn insert(&'static self, key: usize, id: u64, value: u64, dred_number: u64) -> Option<Lease> {
         for slot in self.candidates(key) {
             // Live objects have one owner. Reserve the cell before setting
             // its fields; release publishes them together via the key.
             if slot.key.compare_exchange(0, 1, Relaxed, Relaxed).is_ok() {
                 slot.id.store(id, SeqCst);
                 slot.value.store(value, Relaxed);
+                slot.dred_number.store(dred_number, Relaxed);
                 slot.recording.initialize(value);
                 slot.key.store(key, SeqCst);
                 return Some(Lease(slot));
@@ -275,13 +277,18 @@ fn list_object(slot: &Slot, value: u64) -> Option<EventObject> {
 
 impl ListTrace {
     pub(crate) fn new(list: &ID3D12GraphicsCommandList) -> Self {
+        Self::with_dred_number(list, None)
+    }
+
+    pub(crate) fn with_dred_number(list: &ID3D12GraphicsCommandList, number: Option<u32>) -> Self {
         let created = || {
             journal()?;
             let identity = CommandListIdentity::allocate()?.recording();
             let key = list.as_raw() as usize;
-            let lease = LISTS.insert(key, identity.id.get(), (identity.generation.get() << 2) | OPEN);
+            let label = number.map_or(0, |number| u64::from(number) + 1);
+            let lease = LISTS.insert(key, identity.id.get(), (identity.generation.get() << 2) | OPEN, label);
             publish(DirectKind::CommandListCreated, Some(EventObject::CommandList(identity)), None,
-                [DIRECT, u64::from(lease.is_some()), 0]);
+                [DIRECT, u64::from(lease.is_some()), label]);
             lease
         };
         Self(created())
@@ -309,7 +316,8 @@ impl ListChange {
 
     pub(crate) fn reset_end(self, begin: Option<EventId>, result: &WindowsResult<()>) {
         let (value, advanced) = super::direct::reset_state(self.transition.old, result.is_ok());
-        let marker = publish(DirectKind::ResetEnd, list_object(self.slot, value), begin, [status(result), u64::from(advanced), 0]);
+        let label = if advanced { self.slot.dred_number.load(Relaxed) } else { 0 };
+        let marker = publish(DirectKind::ResetEnd, list_object(self.slot, value), begin, [status(result), u64::from(advanced), label]);
         if result.is_ok() && !advanced {
             self.slot.recording.invalidate();
         } else {
@@ -321,7 +329,8 @@ impl ListChange {
 
     pub(crate) fn closed(self, result: &WindowsResult<()>) {
         let value = super::direct::close_state(self.transition.old, result.is_ok());
-        let marker = publish(DirectKind::Closed, list_object(self.slot, value), None, [status(result), 0, 0]);
+        let label = if result.is_ok() { self.slot.dred_number.load(Relaxed) } else { 0 };
+        let marker = publish(DirectKind::Closed, list_object(self.slot, value), None, [status(result), 0, label]);
         self.slot.recording.finish(self.transition, value, marker);
     }
 }
@@ -346,7 +355,7 @@ impl FenceTrace {
         let create = || {
             journal()?;
             let id = FenceId::allocate()?;
-            let lease = FENCES.insert(fence.as_raw() as usize, id.get(), 0);
+            let lease = FENCES.insert(fence.as_raw() as usize, id.get(), 0, 0);
             publish(DirectKind::FenceCreated, Some(EventObject::Fence(id)), None,
                 [0, u64::from(lease.is_some()), 0]);
             lease

@@ -22,6 +22,42 @@ fn api_batch(
 }
 
 #[test]
+fn dred_name_keeps_distinct_recordings_and_ignores_missing_or_failed_evidence() {
+    let journal = Journal::new(1, 32).unwrap();
+    let mut producer = journal.register_current(None).unwrap();
+    let mut list = CommandListIdentity::allocate().unwrap();
+    let first = list.recording();
+    let second = list.advance_recording().unwrap();
+    let legacy = CommandListIdentity::allocate().unwrap().recording();
+    let failed = CommandListIdentity::allocate().unwrap().recording();
+    let max_label = CommandListIdentity::allocate().unwrap().recording();
+    let named = EventObject::CommandList(first);
+    // DRED name zero has a nonzero encoding.
+    issue(&mut producer, DirectKind::CommandListCreated, named, None, [0, 1, 1]);
+    issue(&mut producer, DirectKind::Closed, named, None, [0, 0, 1]);
+    issue(&mut producer, DirectKind::ResetEnd, EventObject::CommandList(second), None, [0, 1, 1]);
+    issue(&mut producer, DirectKind::CommandListCreated, EventObject::CommandList(legacy), None, [0, 1, 0]);
+    issue(&mut producer, DirectKind::ResetEnd, EventObject::CommandList(failed), None, [0x80070057, 0, 1]);
+    issue(&mut producer, DirectKind::Closed, EventObject::CommandList(max_label), None, [0, 0, u64::from(u32::MAX) + 1]);
+    let queue = QueueId::allocate().unwrap();
+    let batch = ExecuteBatchId::allocate().unwrap();
+    let closed = issue(&mut producer, DirectKind::Closed, EventObject::CommandList(second), None, [0, 0, 1]);
+    issue(&mut producer, DirectKind::ExecuteMember, EventObject::CommandList(second), Some(closed), [batch.get(), 0, 2]);
+    let begin = issue(&mut producer, DirectKind::ExecuteBegin, EventObject::Queue(queue), None, [batch.get(), 1, 1]);
+    issue(&mut producer, DirectKind::ExecuteReturn, EventObject::Queue(queue), Some(begin), [batch.get(), VERIFIED_MEMBERS, 0]);
+    issue(&mut producer, DirectKind::ExecuteMemberEnd, EventObject::CommandList(second), Some(closed), [batch.get(), 0, 2]);
+    let wire = journal.snapshot().to_bytes();
+    let snapshot = JournalSnapshot::from_bytes(&wire).unwrap();
+    let timeline = DirectTimeline::read(&snapshot);
+    assert_eq!(timeline.dred_recordings(0), vec![first, second]);
+    assert!(timeline.recording_history(first).verified_submissions.is_empty());
+    assert_eq!(timeline.recording_history(second).verified_submissions, [(batch, 0)]);
+    assert_eq!(timeline.batches[&batch].queue, Some(queue));
+    assert_eq!(timeline.dred_recordings(u32::MAX), vec![max_label]);
+    assert!(timeline.dred_recordings(1424).is_empty());
+}
+
+#[test]
 fn list_create_reset_success_failure_close_and_execute_keep_generations() {
     let journal = Journal::new(1, 32).unwrap();
     let mut p = journal.register_current(Some(19)).unwrap();

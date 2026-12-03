@@ -8313,8 +8313,6 @@ impl Host {
                 &allocator,
                 None,
             )?;
-            #[cfg(feature = "diagnostics")]
-            let direct_trace = direct_host::ListTrace::new(&list);
             let prelude = Mutex::new(None);
             if !lazy_prelude() {
                 *prelude.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude().map(|p| (p, now_ms()));
@@ -8325,7 +8323,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let indirects = indirects::Shared::default();
             #[cfg(feature = "diagnostics")]
-            if dred_on() || dred_light() {
+            let dred_number = if dred_on() || dred_light() {
                 static NUMBER: AtomicU32 = AtomicU32::new(0);
                 let number = NUMBER.fetch_add(1, Ordering::Relaxed);
                 name(&list, || format!("victory host list {number}"));
@@ -8341,7 +8339,12 @@ impl Host {
                         std::sync::Arc::downgrade(&indirects),
                     ),
                 );
-            }
+                Some(number)
+            } else {
+                None
+            };
+            #[cfg(feature = "diagnostics")]
+            let direct_trace = direct_host::ListTrace::with_dred_number(&list, dred_number);
             // The list is open and empty: its run is timed from here.
             let meter = crate::cardmeter::begin(&list, crate::cardmeter::Kind::Lists).raw();
             LISTS_ALIVE.fetch_add(1, Ordering::Relaxed);
