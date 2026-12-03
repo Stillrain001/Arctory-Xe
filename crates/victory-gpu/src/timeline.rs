@@ -25,6 +25,8 @@
 #[cfg(all(windows, feature = "diagnostics"))]
 mod hooks;
 #[cfg(all(windows, feature = "diagnostics"))]
+pub mod correlation;
+#[cfg(all(windows, feature = "diagnostics"))]
 mod record;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) mod report;
@@ -33,8 +35,21 @@ pub(crate) mod report;
 pub use hooks::import;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use record::{Span, span};
+#[cfg(all(test, windows, feature = "diagnostics"))]
+pub(crate) use record::with_test_recording;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) use record::{called, card_wait, on, polled, presented, sent, ticks, title_thread, told};
+
+#[cfg(windows)]
+#[inline(always)]
+pub(crate) fn dxgi_present(call: impl FnOnce() -> windows::core::HRESULT) -> windows::core::HRESULT {
+    #[cfg(feature = "diagnostics")]
+    let op = correlation::Interval::begin("PresentBegin", "PresentEnd", 0);
+    let hr = call();
+    #[cfg(feature = "diagnostics")]
+    op.finish(hr.0 as u32 as u64);
+    hr
+}
 
 /// A dependency observed at this instant. The id is process-local.
 #[inline(always)]
@@ -42,7 +57,7 @@ pub(crate) fn point(_name: &'static str, _id: u64) {
     #[cfg(all(windows, feature = "diagnostics"))]
     if record::on() {
         let now = record::ticks();
-        record::put(record::Kind::Point, _name, (now, now), _id, 0, 0);
+        record::put(record::Kind::Point, _name, (now, now), _id, 0);
     }
 }
 

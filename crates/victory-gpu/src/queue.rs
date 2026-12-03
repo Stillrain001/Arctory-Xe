@@ -423,6 +423,8 @@ fn stuck_since(
 /// [`release_held`], running all that queue `q` holds where `force(q)`.
 #[cfg(windows)]
 fn release_where(force: &dyn Fn(usize) -> bool) {
+    #[cfg(feature = "diagnostics")]
+    let _older_work = crate::timeline::correlation::Context::default().enter();
     if behind::on() {
         // What queues stand at is looked at by the thread that runs them.
         behind::wake();
@@ -965,6 +967,8 @@ fn overlay_resource(parameters: *const Plane) -> Option<This> {
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let _source = crate::timeline::correlation::Context::token(_token).enter();
     execute(this, count, lists);
 }
 /// Signal with sync settings for the top and bottom of the pipe; our
@@ -1290,6 +1294,15 @@ extern "system" fn present(
     let _ = this;
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let _source = {
+        use crate::timeline::correlation::{self, Context};
+        let token = if correlation::active() && planes > 0 { present_token(plane_parameters) } else { 0 };
+        let source = Context { present: correlation::id(), ..Context::token(token) };
+        let scope = source.enter();
+        correlation::mark("TitlePresentBegin", source.present, 0);
+        scope
+    };
     let called = crate::timeline::span("the title's Present");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
@@ -1413,7 +1426,7 @@ extern "system" fn present(
             this,
             texture.map(|(_, copy, state)| (copy, state)),
             overlay.map(|(_, copy, state)| (copy, state)),
-            Shown { frame, resource, video, placement },
+            Shown { #[cfg(feature = "diagnostics")] source: crate::timeline::correlation::current(), frame, resource, video, placement },
         );
         called.end();
         #[cfg(feature = "diagnostics")]
@@ -1453,7 +1466,7 @@ extern "system" fn present(
             texture,
             state,
             overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
-            Shown { frame, resource: resource as usize, video, placement },
+            Shown { #[cfg(feature = "diagnostics")] source: crate::timeline::correlation::current(), frame, resource: resource as usize, video, placement },
         );
         crate::resource::host_transition(resource, state);
         if let Some((over_res, _, over_state)) = overlay {
@@ -1518,9 +1531,29 @@ fn planes_seen(frame: u64, planes: u32, at: *const Plane) {
     tracing::info!(frame, planes, raw = words.join(" "), seen = seen.join("; "), "the title's present passes another number of planes (only the first plane's first resource is shown)");
 }
 
+/// Read only the token. A tracing probe must never materialize title memory.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn present_token(plane: *const Plane) -> u64 {
+    use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
+    if plane.is_null() { return 0; }
+    let mut token = 0u64;
+    // SAFETY: the kernel checks the input address. The output is one writable u64.
+    let read = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), plane.cast(), (&raw mut token).cast(), size_of::<u64>(), std::ptr::null_mut())
+    };
+    if read != 0 { token } else { 0 }
+}
+
 /// Diagnostics: the title's present is over.
 #[cfg(all(windows, feature = "diagnostics"))]
 fn frame_ends() {
+    let source = crate::timeline::correlation::current();
+    if source.present != 0 {
+        crate::timeline::correlation::mark("TitlePresentEnd", source.present, 0);
+    }
+    if source.logical != 0 {
+        crate::timeline::correlation::mark("FrameEnd", source.logical, source.present);
+    }
     crate::timeline::presented();
     crate::faultbook::frame();
     crate::ab::presented(|switch, was, will| {
@@ -1535,6 +1568,8 @@ fn frame_ends() {
 #[cfg(windows)]
 #[derive(Clone, Copy)]
 struct Shown {
+    #[cfg(feature = "diagnostics")]
+    source: crate::timeline::correlation::Context,
     frame: u64,
     resource: usize,
     video: bool,
@@ -1560,6 +1595,8 @@ fn show_planes(
     overlay: Option<(&windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>,
     what: Shown,
 ) {
+    #[cfg(feature = "diagnostics")]
+    let _source = what.source.enter();
     let Some(host) = crate::host::host() else {
         return;
     };
@@ -1928,7 +1965,21 @@ const _: () = assert!(object::slots(&NEWER_FUNCTIONS) >= object::console_slots::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // These fixtures share WAITING and AT_PRESENT. A synthetic Present can
+    // release another test's pending fence before it checks the held reference.
+    #[cfg(windows)]
+    static HELD_QUEUE_TESTS: Mutex<()> = Mutex::new(());
     use crate::object::slot;
+
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn present_token_probe_reads_only_the_token_and_handles_missing_memory() {
+        let token = 27u64;
+        assert_eq!(present_token((&raw const token).cast()), 27);
+        assert_eq!(present_token(std::ptr::null()), 0);
+        assert_eq!(present_token(std::ptr::without_provenance(1)), 0);
+    }
 
     #[test]
     fn the_queue_table_has_room_after_its_last_method() {
@@ -2028,6 +2079,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_present_keeps_another_queues_wait_for_one_frame() {
+        let _only = lock(&HELD_QUEUE_TESTS);
         let null = std::ptr::null();
         let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
         let compute = QueueDesc { kind: 2, ..desc };
@@ -2206,6 +2258,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_line_in_hand_outlives_its_queue_and_is_retired() {
+        let _only = lock(&HELD_QUEUE_TESTS);
         let q = new_queue();
         lock(&queue(q).held.commands).push(Held::Run(vec![], vec![]));
         register(q);
@@ -2229,6 +2282,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_retired_line_is_not_run() {
+        let _only = lock(&HELD_QUEUE_TESTS);
         let q = new_queue();
         let gate = new_fence();
         wait(q, gate, 1);
@@ -2254,6 +2308,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_queued_wait_or_signal_keeps_its_fence() {
+        let _only = lock(&HELD_QUEUE_TESTS);
         let (q, gate, signalled) = (new_queue(), new_fence(), new_fence());
         assert_eq!(refs(gate), 1);
         assert_eq!(wait(q, gate, 1), S_OK);

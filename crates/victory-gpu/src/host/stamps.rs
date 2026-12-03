@@ -9,7 +9,7 @@ use windows::core::Interface;
 
 use super::*;
 
-/// Submissions stamped (three frames have some hundred and twenty).
+/// Submissions stamped per process. A later capture never reuses an in-flight GPU slot.
 const MOST: usize = 1024;
 
 struct Stamps {
@@ -67,29 +67,19 @@ pub(crate) fn timeline_stamps() -> Vec<(u64, u64)> {
     times(NEXT.load(Ordering::Relaxed).min(MOST))
 }
 
-/// The stamps are used from the first again, for the next timeline.
-pub(crate) fn timeline_restart() {
-    if let Some(Some(stamps)) = STAMPS.get() {
-        // SAFETY: the mapping holds twice `MOST` tick counts; the card wrote
-        // them some frames ago.
-        unsafe { std::ptr::write_bytes(stamps.back as *mut u8, 0, 16 * MOST) };
-    }
-    NEXT.store(0, Ordering::Relaxed);
-}
-
 /// The first `taken` of them.
 fn times(taken: usize) -> Vec<(u64, u64)> {
     let (Some(Some(stamps)), Some(host)) = (STAMPS.get(), host()) else {
         return Vec::new();
     };
     let (mut card, mut pc) = (0, 0);
-    // SAFETY: plain queries; the mapping holds twice `MOST` tick counts.
+    // SAFETY: plain queries of the existing queue.
     let (frequency, back) = unsafe {
         if host.queue.GetClockCalibration(&mut card, &mut pc).is_err() {
             return Vec::new();
         }
         let frequency = host.queue.GetTimestampFrequency().unwrap_or(0);
-        (frequency, std::slice::from_raw_parts(stamps.back as *const u64, 2 * MOST))
+        (frequency, stamps.back as *const u64)
     };
     if frequency == 0 {
         return Vec::new();
@@ -97,14 +87,16 @@ fn times(taken: usize) -> Vec<(u64, u64)> {
     // By the two calibrations, the card's clock as it ran between them.
     let (card0, pc0) = stamps.calibrated;
     let rate = match card.saturating_sub(card0) {
-        0 => 1e7 / frequency as f64,
+        0 => crate::diagnostics::qpc_frequency() as f64 / frequency as f64,
         passed => pc.saturating_sub(pc0) as f64 / passed as f64,
     };
     let place = |ticks: u64| (pc0 as f64 + (ticks as f64 - card0 as f64) * rate) as u64;
     (0..taken)
-        .map(|at| match (back[at], back[MOST + at]) {
-            (0, _) | (_, 0) => (0, 0),
-            (from, to) => (place(from), place(to)),
+        .map(|at| {
+            // SAFETY: the persistently mapped resource has two aligned u64
+            // slots per capture. The GPU is the only writer after setup.
+            let (from, to) = unsafe { (back.add(at).read_volatile(), back.add(MOST + at).read_volatile()) };
+            if from == 0 || to <= from { (0, 0) } else { (place(from), place(to)) }
         })
         .collect()
 }

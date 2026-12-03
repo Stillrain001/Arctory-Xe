@@ -184,15 +184,26 @@ fn write_metadata(
     metadata: &Metadata<'_>,
     checkpoint: &DirectCheckpoint,
 ) -> io::Result<()> {
-    writeln!(out, "metadata_version=1")?;
+    writeln!(out, "metadata_version=2")?;
     writeln!(out, "run_id={}", metadata.run_id)?;
     writeln!(out, "pid={}", metadata.pid)?;
     writeln!(out, "binary_blake3={}", metadata.binary)?;
     writeln!(out, "victory_version={}", env!("CARGO_PKG_VERSION"))?;
     writeln!(out, "checkpoint_sequence={}", metadata.sequence)?;
     writeln!(out, "requested_unix_ns={}", metadata.requested_ns)?;
-    writeln!(out, "clock_source=ProcessInstant")?;
-    writeln!(out, "clock_unit=nanoseconds")?;
+    let session = victory_hle::journal_diagnostics::session();
+    writeln!(out, "session_id={}", session.id.as_deref().unwrap_or("unknown"))?;
+    if let Some(start) = session.process_start_filetime {
+        writeln!(out, "process_start_filetime_100ns={start}")?;
+    }
+    writeln!(out, "executable={}", session.executable.display())?;
+    let (before, utc, after) = session.clock_anchor;
+    writeln!(out, "clock_anchor_qpc_before={before}")?;
+    writeln!(out, "clock_anchor_filetime_100ns={utc}")?;
+    writeln!(out, "clock_anchor_qpc_after={after}")?;
+    writeln!(out, "clock_source=QPC")?;
+    writeln!(out, "clock_unit=counter_ticks")?;
+    writeln!(out, "qpc_frequency_hz={}", victory_hle::journal_diagnostics::qpc_frequency())?;
     writeln!(out, "snapshot_frozen={}", checkpoint.snapshot.frozen)?;
     writeln!(out, "removal_race_possible={}", checkpoint.removal_race_possible())?;
     writeln!(out, "removal_samples_atomic=false")?;
@@ -214,12 +225,12 @@ fn write_metadata(
 }
 
 fn write_observation(out: &mut impl Write, label: &str, sample: RemovalObservation) -> io::Result<()> {
-    writeln!(out, "{label}_hresult_read_ns={}", sample.hresult_read.ticks())?;
+    writeln!(out, "{label}_hresult_read_qpc={}", sample.hresult_read.ticks())?;
     writeln!(out, "{label}_hresult_valid={}", sample.hresult.is_some())?;
     if let Some(hr) = sample.hresult {
         writeln!(out, "{label}_hresult={hr:#010x}")?;
     }
-    writeln!(out, "{label}_frozen_read_ns={}", sample.frozen_read.ticks())?;
+    writeln!(out, "{label}_frozen_read_qpc={}", sample.frozen_read.ticks())?;
     writeln!(out, "{label}_frozen={}", sample.frozen)
 }
 

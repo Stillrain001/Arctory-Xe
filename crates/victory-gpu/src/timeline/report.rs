@@ -250,6 +250,7 @@ struct Wait {
 /// to when it ran there.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Run {
+    pub(super) stamp_slot: u64,
     pub(super) fence: u64,
     pub(super) t0: u64,
     pub(super) t1: u64,
@@ -307,6 +308,7 @@ impl Trace {
                     let at = e.b & !COMPUTE;
                     let on = (at as usize).checked_sub(1).and_then(|at| stamps.get(at)).copied().unwrap_or((0, 0));
                     trace.runs.push(Run {
+                        stamp_slot: at,
                         fence: e.a,
                         t0: e.t0,
                         t1: e.t1,
@@ -529,6 +531,7 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
     };
     let _ = writeln!(text, "{} frames in {:.1} ms ({:.1} ms a frame); {} events", frames, ms(stop - start), ms(stop - start) / frames, trace.events.len());
 
+    text.push_str("Present-return intervals and inferred wait/wake chains below are estimates. Use explicit receipts for queue dependencies.\n");
     // The chains.
     let mut all: Vec<Part> = Vec::new();
     for pair in trace.frames.windows(2) {
@@ -715,27 +718,34 @@ pub(super) fn chrome(
     names: &mut Names,
     stacks: &[[usize; DEPTH]],
     threads: &Threads,
+    losses: (usize, usize),
     out: &mut impl std::io::Write,
 ) -> std::io::Result<()> {
+    let session = crate::diagnostics::session();
+    let pid = session.pid;
     let start = trace.events.first().map_or(0, |e| e.t0);
     let us = |t: u64| t.saturating_sub(start) as f64 * 1e6 / frequency() as f64;
-    write!(out, "{{\"traceEvents\":[\n{{\"ph\":\"M\",\"pid\":1,\"tid\":0,\"name\":\"thread_name\",\"args\":{{\"name\":\"the card\"}}}}")?;
+    write!(out, "{{\"traceEvents\":[\n{{\"ph\":\"M\",\"pid\":{pid},\"tid\":0,\"name\":\"thread_name\",\"args\":{{\"name\":\"the card\"}}}}")?;
     for (id, (_, name, begun)) in &threads.all {
         let name = if name.is_empty() { names.of(*begun + 1) } else { name.clone() };
         write!(
             out,
-            ",\n{{\"ph\":\"M\",\"pid\":1,\"tid\":{id},\"name\":\"thread_name\",\"args\":{{\"name\":\"{}\"}}}}",
+            ",\n{{\"ph\":\"M\",\"pid\":{pid},\"tid\":{id},\"name\":\"thread_name\",\"args\":{{\"name\":\"{}\"}}}}",
             escaped(&name)
         )?;
     }
     for e in &trace.events {
         let (ts, dur) = (us(e.t0), us(e.t1) - us(e.t0));
-        let (pid, tid, cpu) = (1, e.thread, e.cpu);
+        let (tid, cpu) = (e.thread, e.cpu);
+        // Decimal strings preserve all 64 bits in Chrome/JavaScript readers.
+        let optional = |id: u64| if id == 0 { "null".to_owned() } else { format!("\"{id}\"") };
+        let fields = format!("\"logical_frame_id\":{},\"present_id\":{},\"observer_frame_id\":{},\"request_id\":{},\"t0_qpc\":\"{}\",\"t1_qpc\":\"{}\"",
+            optional(e.context.logical), optional(e.context.present), optional(e.observer), optional(e.context.request), e.t0, e.t1);
         match e.kind {
             Kind::Wake => {}
             Kind::Told => write!(
                 out,
-                ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"told\",\"name\":\"{}\",\"args\":{{\"at\":\"{:#x}\",\"value\":\"{:#x}\"}}}}",
+                ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"told\",\"name\":\"{}\",\"args\":{{{fields},\"at\":\"{:#x}\",\"value\":\"{:#x}\"}}}}",
                 escaped(e.name),
                 e.a,
                 e.b
@@ -745,19 +755,19 @@ pub(super) fn chrome(
                 let stack: Vec<String> = stack.iter().take_while(|a| **a != 0).map(|a| format!("{a:#x}")).collect();
                 write!(
                     out,
-                    ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"sample\",\"name\":\"{}\",\"args\":{{\"at\":\"{:#x}\",\"stack\":\"{}\"}}}}",
+                    ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"sample\",\"name\":\"{}\",\"args\":{{{fields},\"at\":\"{:#x}\",\"stack\":\"{}\"}}}}",
                     escaped(&names.of(e.a as usize)),
                     e.a,
                     stack.join(" ")
                 )?;
             }
-            Kind::Frame => write!(out, ",\n{{\"ph\":\"i\",\"s\":\"g\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"name\":\"a frame ends\"}}")?,
+            Kind::Frame => write!(out, ",\n{{\"ph\":\"i\",\"s\":\"g\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"name\":\"a frame ends\",\"args\":{{{fields}}}}}")?,
             Kind::Wait => {
                 let site = (e.stack as usize).checked_sub(1).and_then(|s| stacks.get(s)).map_or(String::new(), |s| names.site(s));
                 write!(
                     out,
                     ",\n{{\"ph\":\"X\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"dur\":{dur:.1},\"cat\":\"wait\",\"cname\":\"grey\",\
-                     \"name\":\"wait\",\"args\":{{\"what\":\"{}\",\"object\":\"{:#x}\",\"fence\":\"{}\",\"at\":\"{}\"}}}}",
+                     \"name\":\"wait\",\"args\":{{{fields},\"what\":\"{}\",\"object\":\"{:#x}\",\"fence\":\"{}\",\"at\":\"{}\"}}}}",
                     e.name,
                     e.a,
                     e.b,
@@ -766,13 +776,13 @@ pub(super) fn chrome(
             }
             Kind::Point => write!(
                 out,
-                ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"name\":\"{}\",\"args\":{{\"id\":{}}}}}",
-                escaped(e.name), e.a
+                ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"name\":\"{}\",\"args\":{{{fields},\"id\":{},\"a\":\"{}\",\"b\":\"{}\"}}}}",
+                escaped(e.name), e.a, e.a, e.b
             )?,
             _ => write!(
                 out,
                 ",\n{{\"ph\":\"X\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"dur\":{dur:.1},\"cat\":\"{:?}\",\"name\":\"{}\",\
-                 \"args\":{{\"a\":{},\"b\":{},\"cpu\":{cpu}}}}}",
+                 \"args\":{{{fields},\"a\":{},\"b\":{},\"cpu\":{cpu}}}}}",
                 e.kind,
                 escaped(e.name),
                 e.a,
@@ -783,11 +793,11 @@ pub(super) fn chrome(
     for r in trace.runs.iter().filter(|r| r.on != (0, 0)) {
         write!(
             out,
-            ",\n{{\"ph\":\"X\",\"pid\":1,\"tid\":0,\"ts\":{:.1},\"dur\":{:.1},\"name\":\"submission {}\",\"args\":{{\"sent by\":{}}}}}",
+            ",\n{{\"ph\":\"X\",\"pid\":{pid},\"tid\":0,\"ts\":{:.1},\"dur\":{:.1},\"name\":\"submission {}\",\"args\":{{\"sent by\":{},\"stamp_slot\":{},\"gpu_begin_qpc\":\"{}\",\"gpu_end_qpc\":\"{}\"}}}}",
             us(r.on.0),
             us(r.on.1) - us(r.on.0),
             r.fence,
-            r.thread
+            r.thread, r.stamp_slot, r.on.0, r.on.1
         )?;
     }
     // Who woke whom.
@@ -798,15 +808,20 @@ pub(super) fn chrome(
                 id += 1;
                 write!(
                     out,
-                    ",\n{{\"ph\":\"s\",\"pid\":1,\"tid\":{other},\"ts\":{:.1},\"id\":{id},\"cat\":\"wake\",\"name\":\"woke\"}},\
-                     \n{{\"ph\":\"f\",\"bp\":\"e\",\"pid\":1,\"tid\":{thread},\"ts\":{:.1},\"id\":{id},\"cat\":\"wake\",\"name\":\"woke\"}}",
+                    ",\n{{\"ph\":\"s\",\"pid\":{pid},\"tid\":{other},\"ts\":{:.1},\"id\":{id},\"cat\":\"inferred wake\",\"name\":\"possible waker\"}},\
+                     \n{{\"ph\":\"f\",\"bp\":\"e\",\"pid\":{pid},\"tid\":{thread},\"ts\":{:.1},\"id\":{id},\"cat\":\"inferred wake\",\"name\":\"possible waker\"}}",
                     us(at),
                     us(w.t1)
                 )?;
             }
         }
     }
-    writeln!(out, "\n]}}")
+    let (before, utc, after) = session.clock_anchor;
+    let (lost, lost_stacks) = losses;
+    let id = session.id.as_ref().map_or("null".to_owned(), |id| format!("\"{id}\""));
+    let created = session.process_start_filetime.map_or("null".to_owned(), |t| format!("\"{t}\""));
+    writeln!(out, "\n],\"victory\":{{\"version\":2,\"session_id\":{id},\"pid\":{},\"process_start_filetime_100ns\":{created},\"executable\":\"{}\",\"clock\":\"QPC\",\"qpc_frequency_hz\":{},\"trace_origin_qpc\":{start},\"trace_origin_qpc_exact\":\"{start}\",\"trace_ts_unit\":\"us\",\"clock_anchor_qpc_before\":\"{before}\",\"clock_anchor_filetime_100ns\":\"{utc}\",\"clock_anchor_qpc_after\":\"{after}\",\"events_lost\":{lost},\"stacks_lost\":{lost_stacks}}}}}",
+        session.pid, escaped(&session.executable.to_string_lossy()), frequency())
 }
 
 /// Writes both files.
@@ -818,6 +833,9 @@ pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after:
     if lost > 0 {
         let _ = writeln!(text, "\n{lost} events were lost: the buffer was full");
     }
+    if data.lost_stacks > 0 {
+        let _ = writeln!(text, "{} stacks were lost: the stack buffer was full", data.lost_stacks);
+    }
     let beside = if file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("txt")) {
         file.with_extension("summary.txt")
     } else {
@@ -825,7 +843,7 @@ pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after:
     };
     let written = std::fs::write(&beside, text).and_then(|()| {
         let mut out = std::io::BufWriter::new(std::fs::File::create(file)?);
-        chrome(&trace, &mut names, &data.stacks, after, &mut out)?;
+        chrome(&trace, &mut names, &data.stacks, after, (lost, data.lost_stacks), &mut out)?;
         std::io::Write::flush(&mut out)
     });
     match written {
@@ -846,6 +864,8 @@ mod tests {
             b,
             name,
             thread,
+            context: Default::default(),
+            observer: 0,
             stack: 0,
             cpu: 0,
             kind,
@@ -910,6 +930,25 @@ mod tests {
     }
 
     #[test]
+    fn chrome_preserves_raw_qpc_ids_unknowns_and_losses() {
+        let mut point = event(Kind::Point, "DStorageSubmit", 13, (9000, 9000), u64::MAX, 12);
+        point.context.request = u64::MAX;
+        point.observer = 8;
+        let trace = Trace::new(vec![point], &[]);
+        let mut out = Vec::new();
+        chrome(&trace, &mut Names::new(), &[], &Threads::default(), (7, 3), &mut out).unwrap();
+        let json = String::from_utf8(out).unwrap();
+        for field in [
+            r#""t0_qpc":"9000""#, r#""request_id":"18446744073709551615""#,
+            r#""logical_frame_id":null"#, r#""present_id":null"#, r#""observer_frame_id":"8""#,
+            r#""trace_origin_qpc_exact":"9000""#, r#""events_lost":7"#, r#""stacks_lost":3"#,
+        ] {
+            assert!(json.contains(field), "{field} absent in {json}");
+        }
+        assert!(json.contains(&format!(r#""pid":{}"#, std::process::id())));
+    }
+
+    #[test]
     fn trace_and_summary_use_distinct_paths() {
         for (trace_name, summary_name) in [
             ("timeline.json", "timeline.txt"),
@@ -918,7 +957,7 @@ mod tests {
         ] {
             let dir = tempfile::tempdir().unwrap();
             let trace = dir.path().join(trace_name);
-            let data = Data { events: vec![], stacks: vec![], lost: 0 };
+            let data = Data { events: vec![], stacks: vec![], lost: 0, lost_stacks: 0 };
             let threads = Threads::default();
             write(&trace, data, &threads, &threads, vec![]);
             assert!(std::fs::read_to_string(trace).unwrap().starts_with("{\"traceEvents\":"));
@@ -1002,8 +1041,9 @@ mod tests {
     fn real_waits_are_recorded_with_who_ended_them() {
         use super::super::{hooks, record, span};
         use std::sync::{Arc, Condvar, Mutex};
+        let _recording = record::TEST_RECORDING.lock().unwrap_or_else(|e| e.into_inner());
         hooks::wrap_own();
-        record::make_room();
+        assert!(record::make_room());
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let lock = Arc::new(Mutex::new(()));
         record::begin();
@@ -1076,7 +1116,7 @@ mod tests {
         let sites: Vec<String> = data.stacks.iter().map(|s| names.site(s)).collect();
         assert!(sites.iter().any(|s| s.contains("real_waits_are_recorded")), "{sites:?}");
         let mut json = Vec::new();
-        chrome(&trace, &mut names, &data.stacks, &Threads::now(), &mut json).unwrap();
+        chrome(&trace, &mut names, &data.stacks, &Threads::now(), (data.lost, data.lost_stacks), &mut json).unwrap();
         assert!(json.starts_with(b"{\"traceEvents\""));
         let text = summary(&trace, &mut names, &data.stacks, &Threads::now(), &Threads::now());
         assert!(text.contains("frames in"));

@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WindowsPerformanceRecorder Version="1.0" Author="Arctory-Xe">
+  <Profiles>
+    <SystemCollector Id="FrameCollector" Name="Arctory Frame Timeline">
+      <BufferSize Value="256"/>
+      <Buffers Value="256"/>
+    </SystemCollector>
+    <SystemProvider Id="FrameIo">
+      <Keywords>
+        <Keyword Value="ProcessThread"/>
+        <Keyword Value="Loader"/>
+        <Keyword Value="HardFaults"/>
+        <Keyword Value="DiskIO"/>
+        <Keyword Value="DiskIOInit"/>
+        <Keyword Value="FileIO"/>
+        <Keyword Value="FileIOInit"/>
+      </Keywords>
+    </SystemProvider>
+    <SystemProvider Id="FrameScheduling">
+      <Keywords>
+        <Keyword Value="ProcessThread"/>
+        <Keyword Value="Loader"/>
+        <Keyword Value="HardFaults"/>
+        <Keyword Value="DiskIO"/>
+        <Keyword Value="DiskIOInit"/>
+        <Keyword Value="FileIO"/>
+        <Keyword Value="FileIOInit"/>
+        <Keyword Value="CSwitch"/>
+        <Keyword Value="ReadyThread"/>
+      </Keywords>
+    </SystemProvider>
+    <Profile Id="ArctoryFrame.Light.Memory" Name="ArctoryFrame" Description="Frame hard faults and storage activity" DetailLevel="Light" LoggingMode="Memory">
+      <Collectors>
+        <SystemCollectorId Value="FrameCollector">
+          <SystemProviderId Value="FrameIo"/>
+        </SystemCollectorId>
+      </Collectors>
+    </Profile>
+    <Profile Id="ArctoryScheduling.Light.Memory" Name="ArctoryScheduling" Description="Frame hard faults, storage and thread scheduling" DetailLevel="Light" LoggingMode="Memory">
+      <Collectors>
+        <SystemCollectorId Value="FrameCollector">
+          <SystemProviderId Value="FrameScheduling"/>
+        </SystemCollectorId>
+      </Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>

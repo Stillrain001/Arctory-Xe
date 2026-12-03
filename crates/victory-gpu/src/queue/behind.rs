@@ -111,6 +111,8 @@ pub(super) trait Work: Send {
 }
 
 struct Entry<W> {
+    #[cfg(feature = "diagnostics")]
+    source: crate::timeline::correlation::Context,
     number: u64,
     queue: usize,
     what: W,
@@ -207,7 +209,9 @@ impl<W: Work> Lane<W> {
         state.runs += usize::from(what.runs());
         let number = state.next;
         state.next += 1;
-        state.items.push_back(Entry { number, queue, what, mark });
+        state.items.push_back(Entry { number, queue, what, mark,
+            #[cfg(feature = "diagnostics")] source: crate::timeline::correlation::current(),
+        });
     }
 
     /// Adds to the end of the line, and has it looked at.
@@ -331,12 +335,16 @@ impl<W: Work> Lane<W> {
     fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
         let began = Instant::now();
         let (number, queue, runs, mark) = (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark);
+        #[cfg(feature = "diagnostics")]
+        let _source = entry.source.enter();
         let parts = entry.what.unfold();
         STATS[UNFOLDING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
         for (i, what) in parts.into_iter().enumerate() {
-            state.items.insert(at + i, Entry { number, queue, what, mark });
+            state.items.insert(at + i, Entry { number, queue, what, mark,
+                #[cfg(feature = "diagnostics")] source: entry.source,
+            });
         }
     }
 
@@ -468,10 +476,12 @@ impl<W: Work> Lane<W> {
                 state.items.insert(at, next);
                 break;
             }
-            let Entry { number, queue, what, mark: theirs } = next;
+            let Entry { number, queue, what, mark: theirs, #[cfg(feature = "diagnostics")] source } = next;
             let waits = what.ask().is_some() && what.raises();
             match entry.what.take_along(what) {
                 Ok(run) => {
+                    #[cfg(feature = "diagnostics")]
+                    { entry.source = entry.source.common(source); }
                     runs += usize::from(run);
                     mark = mark.max(theirs);
                     if waits {
@@ -480,7 +490,7 @@ impl<W: Work> Lane<W> {
                     }
                 }
                 Err(what) => {
-                    self.lock().items.insert(at, Entry { number, queue, what, mark: theirs });
+                    self.lock().items.insert(at, Entry { number, queue, what, mark: theirs, #[cfg(feature = "diagnostics")] source });
                     break;
                 }
             }
@@ -489,6 +499,8 @@ impl<W: Work> Lane<W> {
             let floor = self.lock().floor(entry.queue);
             entry.what.marked(mark.max(floor));
         }
+        #[cfg(feature = "diagnostics")]
+        let _source = entry.source.enter();
         entry.what.go(forced);
         {
             let mut state = self.lock();
@@ -1216,6 +1228,67 @@ mod tests {
         look(&lane);
         assert!(MARKS.take().is_empty());
         assert_eq!(*log.lock().unwrap(), ["a", "b", "c", "d", "x+y", "present"]);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn frame_provenance_survives_enqueue_unfold_and_cross_thread_run() {
+        use crate::timeline::correlation::{Context, current};
+
+        struct Probe {
+            observations: Arc<Mutex<Vec<Context>>>,
+            fold: bool,
+            join: bool,
+        }
+
+        impl Work for Probe {
+            type Ask = ();
+            fn ask(&self) -> Option<()> { None }
+            fn reason(_: &()) -> Reason { Reason::Unknown }
+            fn met(_: &()) -> bool { true }
+            fn shows(&self) -> bool { false }
+            fn runs(&self) -> bool { true }
+            fn folded(&self) -> bool { self.fold }
+            fn unfold(mut self) -> Vec<Self> {
+                self.fold = false;
+                vec![self]
+            }
+            fn take_along(&mut self, next: Self) -> Result<bool, Self> {
+                if self.join { Ok(true) } else { Err(next) }
+            }
+            fn go(self, _: bool) { self.observations.lock().unwrap().push(current()); }
+        }
+
+        crate::timeline::with_test_recording(|| {
+            let lane = Lane::new();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let probe = |fold, join| Probe { observations: seen.clone(), fold, join };
+            let queued = Context { logical: 5, present: 18, request: 22 };
+            {
+                let _source = queued.enter();
+                lane.push(1, [probe(true, false)]);
+                lane.push(2, [probe(false, true)]);
+            }
+            {
+                let _source = Context { logical: 6, ..queued }.enter();
+                lane.push(2, [probe(false, true)]);
+            }
+            lane.push(3, [probe(false, false)]);
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    let running = Context { logical: 20, present: 0, request: 0 };
+                    let _scope = running.enter();
+                    let limit = lane.lock().next;
+                    lane.look(limit);
+                    assert_eq!(current(), running);
+                }).join().unwrap();
+            });
+            assert_eq!(*seen.lock().unwrap(), [
+                queued,
+                Context { logical: 0, ..queued },
+                Context::default(),
+            ]);
+        });
     }
 
     fn fence() -> usize {
