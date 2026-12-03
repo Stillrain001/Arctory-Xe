@@ -9,7 +9,8 @@
 //! frame generation alone the title's own upscaling runs and its depth and
 //! motion vectors are noted for the present. Without either switch, or
 //! without Streamline, the imports are bound as before. The API looked up
-//! with `GetProcAddress` is served the same way ([`wrap`]).
+//! with `GetProcAddress` is also handled by [`wrap`]. The independent passive
+//! route can wrap the title's own three lifecycle exports when takeover is idle.
 //!
 //! The title's upscaler context stays the title's own (its FidelityFX makes
 //! it), so the title's upscaling runs again on any frame DLSS does not take.
@@ -143,7 +144,21 @@ macro_rules! once {
     }};
 }
 
+mod passive;
 mod pc;
+
+/// Export a snapshot of the enabled observation session. Call outside FFX
+/// callbacks. This does not initialize observation or change rendering.
+pub fn write_passive_observations(out: &mut impl std::io::Write) -> std::io::Result<bool> {
+    passive::write_snapshot(out)
+}
+
+pub use passive::Capture as PassiveCapture;
+
+/// Start the optional snapshot worker before resolving title imports.
+pub fn start_passive_capture_from_env() -> Option<PassiveCapture> {
+    passive::auto_from_env()
+}
 
 /// Binds the title's imports of [`LOADER_DLL`] to the functions here when
 /// DLSS or frame generation is on, keeping what `inner` binds them to (the
@@ -154,8 +169,27 @@ pub struct Interpose<'a> {
 
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+        self.resolve_with_observation(dll, symbol, passive::requested)
+    }
+}
+
+impl Interpose<'_> {
+    fn resolve_with_observation(
+        &self, dll: &str, symbol: &ImportSymbol, requested: impl FnOnce() -> bool,
+    ) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
-        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !(streamline::serving() || pc::active()) {
+        if !dll.eq_ignore_ascii_case(LOADER_DLL) {
+            return found;
+        }
+        if !(streamline::serving() || pc::active()) {
+            if let (
+                Resolution::Found { address, provenance: Provenance::Title },
+                ImportSymbol::Name { name, .. },
+            ) = (&found, symbol)
+                && let Some(address) = passive::route_for(name, *address, passive::Source::Static, requested)
+            {
+                return Resolution::Found { address, provenance: Provenance::Hle };
+            }
             return found;
         }
         match (&found, symbol) {
@@ -173,10 +207,18 @@ impl ImportResolver for Interpose<'_> {
 /// `GetProcAddress` (`modules::kernel`), so that a title that looks the
 /// API up rather than importing it is served the same.
 pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
-    if address == 0 || !dll.eq_ignore_ascii_case(LOADER_DLL) || !streamline::serving() {
+    wrap_with_observation(dll, name, address, passive::requested)
+}
+
+fn wrap_with_observation(dll: &str, name: &str, address: usize, requested: impl FnOnce() -> bool) -> usize {
+    if address == 0 || !dll.eq_ignore_ascii_case(LOADER_DLL) {
         return address;
     }
-    interpose(name, address).unwrap_or(address)
+    if streamline::serving() {
+        return interpose(name, address).unwrap_or(address);
+    }
+    passive::route_for(name, address, passive::Source::Dynamic, || requested() && !pc::active())
+        .unwrap_or(address)
 }
 
 /// Keeps `original` as the title's `name` and gives ours, if we have one.
