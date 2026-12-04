@@ -173,35 +173,52 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// [`lower`]; `counted`: enforce `shader.rs` `USER_DISPATCH_THREADS_X` for lanes
 /// past the thread count (early return when safe, else `partial_active`).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
-    lower_with_particles(parts, counted, None)
+    lower_with_options(parts, counted, None, false)
 }
 
 pub(super) fn lower_container(parts: &Parts, digest: [u8; 16]) -> Result<Lowered, ShaderError> {
+    // CS_GenerateShadowMasks_Checkerboard_NoHair: its native Wave32 assumes
+    // that the tile tag written to LDS by one lane is visible after reconvergence.
+    const SHADOW_MASK: [u8; 16] = [
+        0xb6, 0x90, 0xdc, 0xdb, 0x56, 0x4a, 0x9e, 0x25, 0x89, 0xe3, 0x17, 0xb5, 0xf3, 0x3c, 0x69, 0x62,
+    ];
+    if digest == SHADOW_MASK
+        && host_max_wave() == 32
+        && !parts.native.wave64
+        && matches!(&parts.native.io, StageIo::Cs(cs) if cs.threads == [4, 8, 1])
+    {
+        return lower_with_options(parts, counted_in_threads(parts), None, true);
+    }
     // The two identically named materials have different output behaviour (#695).
     const DUST: [u8; 16] = [0x5a, 0xff, 0x83, 0x7f, 0x99, 0xef, 0xce, 0x46, 0xe9, 0xb8, 0xbd, 0x74, 0xd1, 0x18, 0x3b, 0xbe];
     if digest == DUST && parts.native.stage == HwStage::Ps && let Some(knee) = super::particle_knee() {
-        return lower_with_particles(parts, counted_in_threads(parts), Some(knee));
+        return lower_with_options(parts, counted_in_threads(parts), Some(knee), false);
     }
     lower(parts)
 }
 
-fn lower_with_particles(parts: &Parts, counted: bool, knee: Option<f32>) -> Result<Lowered, ShaderError> {
+fn lower_with_options(
+    parts: &Parts,
+    counted: bool,
+    knee: Option<f32>,
+    shadow_mask_fences: bool,
+) -> Result<Lowered, ShaderError> {
     let plan = rayquery::analyze(parts);
     if !plan.is_active() {
-        let mut l = lower_with(parts, counted, knee, rayquery::Plan::default())?;
+        let mut l = lower_with(parts, counted, knee, shadow_mask_fences, rayquery::Plan::default())?;
         l.ray_queries = plan.counts();
         return Ok(l);
     }
     let counts = plan.counts();
     // A program the lifted form does not lower is lowered as it was: the
     // software traversal (`intersect.rs`), every query of it.
-    match lower_with(parts, counted, knee, plan) {
+    match lower_with(parts, counted, knee, shadow_mask_fences, plan) {
         Ok(mut l) => {
             l.ray_queries = counts;
             Ok(l)
         }
         Err(e) => {
-            let mut l = lower_with(parts, counted, knee, rayquery::Plan::default())?;
+            let mut l = lower_with(parts, counted, knee, shadow_mask_fences, rayquery::Plan::default())?;
             l.ray_queries = super::RayQueries {
                 found: counts.found,
                 why: Some(rayquery::lowering_refused(&e)),
@@ -212,7 +229,13 @@ fn lower_with_particles(parts: &Parts, counted: bool, knee: Option<f32>) -> Resu
     }
 }
 
-fn lower_with(parts: &Parts, counted: bool, knee: Option<f32>, plan: rayquery::Plan) -> Result<Lowered, ShaderError> {
+fn lower_with(
+    parts: &Parts,
+    counted: bool,
+    knee: Option<f32>,
+    shadow_mask_fences: bool,
+    plan: rayquery::Plan,
+) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     let lift = plan.is_active();
     let mut plan = Some(plan);
@@ -220,6 +243,7 @@ fn lower_with(parts: &Parts, counted: bool, knee: Option<f32>, plan: rayquery::P
         let rq = plan.take().unwrap_or_default();
         let mut lower = Lower::new_with(parts, &bad, rq);
         lower.particle_knee = knee;
+        lower.shadow_mask_fences = shadow_mask_fences;
         match lower.run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
@@ -503,6 +527,8 @@ struct Lower<'a> {
     fence_only: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves).
     split_lds: bool,
+    /// Order the checkerboard shadow mask's two LDS tile-tag accesses.
+    shadow_mask_fences: bool,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`super::lds::analyze`]).
     lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
@@ -1791,6 +1817,7 @@ impl<'a> Lower<'a> {
             src0: None,
             console_lanes,
             split_lds,
+            shadow_mask_fences: false,
             lds_meet,
             uav_before_inst: uav_ord.before_inst,
             uav_before_exit: uav_ord.before_exit,
@@ -6882,6 +6909,11 @@ impl<'a> Lower<'a> {
             self.exchange_first(inst);
         }
         let effect = has_memory_or_export_side_effect(inst) || name == "s_barrier";
+        let shadow_mask_store = self.shadow_mask_fences && (offset, name) == (0x7b60, "ds_write_b32");
+        let shadow_mask_load = self.shadow_mask_fences && (offset, name) == (0x7c38, "ds_read_b32");
+        if shadow_mask_store || shadow_mask_load {
+            self.lds_fence();
+        }
         if self.split_lds
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute") || name == "ds_nop")
@@ -6889,8 +6921,7 @@ impl<'a> Lower<'a> {
         {
             if self.lds_looped.contains(&(b, i)) {
                 // (in a loop the host waves take each on its own: a fence, no wait)
-                let (fence, void) = (self.s.m.i32(8), self.s.t.void);
-                self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+                self.lds_fence();
             } else if self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]) {
                 if self.half_meet {
                     // The face-relocation group meets each console wave on its own.
@@ -7003,8 +7034,13 @@ impl<'a> Lower<'a> {
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
         };
-        if ordered && r.is_ok() {
-            self.memory_fence();
+        if r.is_ok() {
+            if ordered {
+                self.memory_fence();
+            }
+            if shadow_mask_store {
+                self.lds_fence();
+            }
         }
         match r {
             Ok(()) => Ok(()),
@@ -7016,6 +7052,12 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
         }
+    }
+
+    /// Order thread-group shared memory without waiting for other lanes.
+    fn lds_fence(&mut self) {
+        let (mode, void) = (self.s.m.i32(8), self.s.t.void);
+        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
 
     /// Writes to buffers made before are seen, by every group, before those made after.
