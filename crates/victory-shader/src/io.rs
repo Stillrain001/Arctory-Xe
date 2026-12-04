@@ -486,7 +486,16 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 .map(move |(i, inst)| ((b, i), inst))
         })
         .filter(|(s, _)| !folded.contains(s))
-        .flat_map(|(_, inst)| inst.reads.iter().map(|r| r.1))
+        .flat_map(|((b, _), inst)| {
+            let defs = &defs;
+            inst.reads.iter().filter_map(move |&(reg, value)| {
+                let overwritten = defs.get(&value).is_some_and(|&(def_block, def_index)| {
+                    overwrites_first_half(p, reg, &p.blocks[def_block].insts[def_index], inst)
+                        && follows_without_back_edge(p, def_block, b)
+                });
+                (!overwritten).then_some(value)
+            })
+        })
         .collect();
     loop {
         let before = used.len();
@@ -510,6 +519,61 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         }
     }
     Ok(io)
+}
+
+/// A complete write under the same EXEC can preserve the register in inactive
+/// lanes, but those lanes never received the interpolation's partial result.
+fn overwrites_first_half(p: &Program, reg: Reg, first: &Inst, overwrite: &Inst) -> bool {
+    if !matches!(first.name(), "v_interp_p1_f32" | "v_interp_p1ll_f16")
+        || !matches!(reg, Reg::V(_))
+        || overwrite.write(reg).is_none()
+    {
+        return false;
+    }
+    let full_write = match &overwrite.fields {
+        Fields::Vintrp { .. } => matches!(overwrite.name(), "v_interp_p1_f32" | "v_interp_mov_f32"),
+        Fields::Valu(v) => {
+            matches!(
+                overwrite.name(),
+                "v_interp_p1ll_f16" | "v_fma_mix_f32" | "v_cvt_f32_f16" | "v_add_f32"
+                    | "v_mul_legacy_f32" | "v_rsq_f32" | "v_fma_f32"
+            ) && v.dpp.is_none()
+                && v.sdwa.is_none()
+        }
+        Fields::Image {
+            data: Operand::Vector { dwords, .. }, dmask, tfe: false, lwe: false, d16: false, ..
+        } => overwrite.name() == "image_sample" && u32::from(*dwords) == dmask.count_ones(),
+        _ => false,
+    };
+    let same_exec = |word| {
+        let reg = Reg::S(crate::ir::EXEC + word);
+        first.read(reg).is_some_and(|before| overwrite.read(reg) == Some(before))
+    };
+    full_write
+        && same_exec(0)
+        && (!p.wave64 || same_exec(1))
+        && !operand_reads(p, overwrite).contains(&reg)
+}
+
+/// Every route to the overwrite has executed the first half in this
+/// iteration. Do not make that assumption through a loop back edge.
+fn follows_without_back_edge(p: &Program, first: usize, overwrite: usize) -> bool {
+    if first == overwrite {
+        return true;
+    }
+    let mut pending = vec![overwrite];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(block) = pending.pop() {
+        if block == first || !seen.insert(block) {
+            continue;
+        }
+        let preds = &p.blocks[block].preds;
+        if preds.is_empty() || preds.iter().any(|&pred| pred < first || pred >= block) {
+            return false;
+        }
+        pending.extend(preds.iter().copied());
+    }
+    true
 }
 
 /// The pixel input VGPRs that `addr` enables, with their meaning.
@@ -772,6 +836,31 @@ mod tests {
                 ((0, 2), Interp::Weighted { attribute }),
             ]
         );
+    }
+
+    #[test]
+    fn overwriting_a_first_half_with_the_same_exec_does_not_read_it() {
+        let first = 0xC808_0000; // v_interp_p1_f32 v2, v0, attr0.x
+        let second = 0xC809_0001; // v_interp_p2_f32 v2, v1, attr0.x
+        let prog = program(&[first, first, second, S_ENDPGM]);
+        let native = pixel(vec![TEXCOORD], 2);
+        let io = raise(&prog, &native).unwrap();
+        assert!(matches!(&io.interps[..], [((0, 2), Interp::Interpolated { .. })]));
+
+        let cmp = 0xBF06_8000; // s_cmp_eq_u32 s0, 0
+        let branch = 0xBF85_0001; // s_cbranch_scc1 over the nop
+        let nop = 0xBF80_0000;
+        let prog = program(&[first, cmp, branch, nop, first, second, S_ENDPGM]);
+        assert!(prog.blocks.len() > 1);
+        let io = raise(&prog, &native).unwrap();
+        assert!(matches!(&io.interps[..], [(_, Interp::Interpolated { .. })]));
+
+        let restrict_exec = 0xBE86_246A; // s_and_saveexec_b64 s[6:7], vcc
+        let prog = program(&[first, restrict_exec, first, second, S_ENDPGM]);
+        let io = raise(&prog, &native).unwrap();
+        assert!(io.interps.iter().any(|(site, interp)| {
+            *site == (0, 0) && matches!(interp, Interp::Weighted { .. })
+        }));
     }
 
     #[test]
