@@ -1,5 +1,14 @@
 # Repository Guidelines
 
+## Mandatory Git checkpoints for all AI agents
+
+本节适用于在本仓库写入的所有 AI 助手和子代理。改代码前读本文件并检查 Git 工作区与暂存区。每完成一项可独立审查的源码修改或诊断修复，执行适用的检查，并在切换任务、交接或结束本轮前做一个本地 Git 提交。交付时报告分支、提交 SHA 和验证结果。
+
+- 按批次提交前，先读工作区的 instructions 目录（本机为 D:/Arctory-Xe-output-artifacts/instructions），按任务号从小到大核对实际源码差异、补丁及验证证据。补交同一编号或未编号的工作时，按改动发生的先后顺序提交。只有报告、采集或只读审计的任务无需在源码仓库造空提交。
+- 只暂存和提交本次任务明确归属的文件或改动块。提交前核对暂存内容，并保留原有及其他代理的改动和暂存状态。
+- 候选修复仍需实机验证时，在独立本地分支做标明验证状态的检查点提交。补丁文件、构建产物和聊天记录不能代替源码提交。
+- 用户明确要求只读、暂缓提交，或存在实际提交阻塞时，按该要求执行并报告具体未提交的改动和原因。推送、合并及改写历史需要各自的授权。
+
 ## Project Overview
 
 VIctory-NVIDIA runs an Xbox Series X|S title's **own x86-64 executable natively on Windows**: no CPU emulation. The title image is mapped into our process, its console imports are bound to our implementations, its D3D12.X calls become host D3D12, and its RDNA2 shader binaries are translated to PC DXIL. This checkout is the NVIDIA fork of upstream VIctory (DLSS, DLSS frame generation, AMD FSR 3 frame generation, fork ray tracing).
