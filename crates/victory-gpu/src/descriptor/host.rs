@@ -5746,10 +5746,7 @@ impl HostHeap {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let Some(host) = host() else { return };
-        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
-            BufferLocation: gpu,
-            SizeInBytes: constant_bytes(size),
-        };
+        let desc = constant_cbv(gpu, size);
         // SAFETY: a slot of our heap; the memory is the caller's.
         unsafe {
             host.device
@@ -5780,7 +5777,7 @@ impl HostHeap {
         self.write_stride(index, 0);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
-        self.keep_ref(index, holds.then_some(buffer));
+        self.keep_ref(index, (holds && size != 0).then_some(buffer));
     }
 
     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
@@ -7150,6 +7147,14 @@ fn constant_bytes(size: u32) -> u32 {
     size.min(LARGEST).next_multiple_of(256)
 }
 
+/// A title descriptor with no bytes is a null CBV even when it names a buffer.
+fn constant_cbv(gpu: u64, size: u32) -> D3D12_CONSTANT_BUFFER_VIEW_DESC {
+    D3D12_CONSTANT_BUFFER_VIEW_DESC {
+        BufferLocation: if size == 0 { 0 } else { gpu },
+        SizeInBytes: constant_bytes(size),
+    }
+}
+
 /// Host CBV and raw-SRV descriptions for a constant buffer of `size` bytes at
 /// `gpu` inside a buffer starting at `base` of `width` bytes (`None`: `gpu` is
 /// out of `[base, base + width)` or not 16-byte aligned).
@@ -7235,6 +7240,20 @@ fn make_twinned(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            if size == 0 {
+                let desc = constant_cbv(address, size);
+                // SAFETY: a slot of our heap; the descriptor names no memory.
+                unsafe { device.CreateConstantBufferView(Some(&desc), at) };
+                if let Some(twin) = twin {
+                    if crate::port_cbv::on() {
+                        null_buffer_view(twin);
+                    } else {
+                        // SAFETY: the twin is a slot of our heap too.
+                        unsafe { device.CreateConstantBufferView(Some(&desc), twin) };
+                    }
+                }
+                return Some(None);
+            }
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if let Some(twin) = twin.filter(|_| crate::port_cbv::on()) {
@@ -7251,10 +7270,7 @@ fn make_twinned(
                 );
                 return None;
             }
-            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
-                BufferLocation: gpu,
-                SizeInBytes: constant_bytes(size),
-            };
+            let desc = constant_cbv(gpu, size);
             // SAFETY: slots of our heap; the range lies in the host copy.
             unsafe {
                 device.CreateConstantBufferView(Some(&desc), at);
@@ -8683,6 +8699,16 @@ mod tests {
         let (cbv, raw) = constant_descs(base, 4096, base, 0).unwrap();
         assert_eq!((cbv.BufferLocation, cbv.SizeInBytes), (0, 0));
         assert!(raw.is_none());
+    }
+
+    #[test]
+    fn an_empty_constant_view_ignores_its_buffer_address() {
+        let address = 0x8000;
+        let empty = constant_cbv(address, 0);
+        assert_eq!((empty.BufferLocation, empty.SizeInBytes), (0, 0));
+
+        let nonempty = constant_cbv(address, 300);
+        assert_eq!((nonempty.BufferLocation, nonempty.SizeInBytes), (address, 512));
     }
 
     /// Descriptor handles name opaque, driver-defined objects. Check the
