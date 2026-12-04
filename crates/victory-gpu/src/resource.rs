@@ -640,14 +640,14 @@ fn twin_texture(
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
-            std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS))
+            std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS, true))
         })
     } else {
         None
     };
     TWINS[0].fetch_add(1, Relaxed);
     Some(std::sync::Arc::new(Twin {
-        colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS)),
+        colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS, true)),
         behind: std::sync::atomic::AtomicU32::new(0),
         through,
         plane,
@@ -1457,6 +1457,8 @@ pub(crate) struct HostTexture {
     /// Overflow tiles leased from `alias_rt`'s pool; dropped after `texture` so
     /// the tiles are returned only once the reserved resource is released.
     _overflow_tiles: Option<crate::alias_rt::OverflowLease>,
+    #[cfg(feature = "diagnostics")]
+    memory_observation: Option<crate::memory_snapshot::runtime::Observation>,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1665,7 +1667,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     crate::texture::unstage(this);
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
-    if let Some(old) = made.take() {
+    if let Some(old) = detach_host(made.take()) {
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
@@ -1873,7 +1875,7 @@ pub(crate) fn grow_small(most: u64) -> usize {
             {
                 crate::texture::unstage(at as This);
                 r.host.grown.store(true, Relaxed);
-                if let Some(old) = made.take() {
+                if let Some(old) = detach_host(made.take()) {
                     REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
                 }
                 drop(made);
@@ -2316,7 +2318,7 @@ fn hosted_with(
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true, None).map(|(t, _)| t) } else { None };
+            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true, None).map(|(t, _, _)| t) } else { None };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -2344,10 +2346,10 @@ fn hosted_with(
         }
         let alias = (!fills(&r.desc)).then(|| (r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size)));
         let created = match texture {
-            Some(texture) => Ok(Some((texture, None))),
+            Some(texture) => Ok(Some((texture, None, false))),
             None => create(&r.desc.levels_from(base), r.host.state, clear, false, alias),
         };
-        let (texture, aliased_rt) = match created {
+        let (texture, aliased_rt, dedicated) = match created {
             Ok(Some(texture)) => texture,
             Err(error) if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY => {
                 crate::residency::allocation_error(&error);
@@ -2367,7 +2369,7 @@ fn hosted_with(
         let mut host = match (tiled, aliased_rt) {
             (Some(tiled), _) => HostTexture::new_tiled(texture, state, tiled),
             (None, Some((fp, overflow))) => HostTexture::new_aliased_rt(texture, state, fp, overflow),
-            (None, None) => HostTexture::new(texture, state),
+            (None, None) => HostTexture::new(texture, state, dedicated),
         };
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
@@ -2405,6 +2407,9 @@ fn hosted_with(
     let now = crate::host::moment();
     if r.host.used.load(Relaxed) != now {
         r.host.used.store(now, Relaxed);
+    }
+    if let Some((host, _)) = made.as_ref() {
+        crate::ffx_observation::resolved(this as usize, host.serial);
     }
     Ok(made.clone())
 }
@@ -3640,7 +3645,7 @@ pub(crate) fn let_go_idle() {
                     }
                     // Detach before the remap guard goes away. The guard is
                     // released before taking the staging lock.
-                    made.take()
+                    detach_host(made.take())
                 } else {
                     None
                 };
@@ -3654,7 +3659,7 @@ pub(crate) fn let_go_idle() {
                 // to let go: a look cost 3 ms after a minute and 14 ms after
                 // 30 (issue #12). The next use stamps it under this lock.
                 r.host.used.store(0, Relaxed);
-                pressure_gone.or_else(|| made.take())
+                pressure_gone.or_else(|| detach_host(made.take()))
             } else {
                 None
             }
@@ -4081,7 +4086,7 @@ fn reclaim_dead_render_targets_with(
                 if idle {
                     // Not superseded: only once the whole backing is unmapped,
                     // not its first page alone.
-                    let copy = if is_superseded { made.take() } else { r.take_unmapped_host(&mut made) };
+                    let copy = if is_superseded { detach_host(made.take()) } else { r.take_unmapped_host(&mut made) };
                     if copy.is_some() {
                         r.host.used.store(0, Relaxed);
                         r.host.twin_tried.store(false, Relaxed);
@@ -4148,7 +4153,7 @@ fn reclaim_dead_render_targets_with(
                         if idle {
                             r.host.used.store(0, Relaxed);
                             r.host.twin_tried.store(false, Relaxed);
-                            (made.take(), true)
+                            (detach_host(made.take()), true)
                         } else {
                             (None, true)
                         }
@@ -4561,7 +4566,7 @@ fn slot_apply(victims: Vec<SlotVictim>, job: &SlotJob, again: bool) -> (u64, u64
                         r.host.wanted.store(u32::MAX, Relaxed);
                         r.host.used.store(0, Relaxed);
                         r.host.slot_evicted.store(crate::host::moment().max(1), Relaxed);
-                        made.take()
+                        detach_host(made.take())
                     } else {
                         None
                     }
@@ -4923,13 +4928,16 @@ impl HostTexture {
         self.flags
     }
 
-    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
+    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32, _dedicated: bool) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        let serial = SERIAL.fetch_add(1, Relaxed) + 1;
+        #[cfg(feature = "diagnostics")]
+        let native = windows::core::Interface::as_raw(&texture) as usize;
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
@@ -4937,13 +4945,15 @@ impl HostTexture {
             filled: false,
             tiled: None,
             base: 0,
-            serial: SERIAL.fetch_add(1, Relaxed) + 1,
+            serial,
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: None,
             _overflow_tiles: None,
+            #[cfg(feature = "diagnostics")]
+            memory_observation: observe_host_texture(serial, _dedicated, bytes, native),
         }
     }
 
@@ -4959,6 +4969,7 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
@@ -4966,13 +4977,15 @@ impl HostTexture {
             filled: false,
             tiled: None,
             base: 0,
-            serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+            serial,
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: Some(footprint),
             _overflow_tiles: Some(overflow),
+            #[cfg(feature = "diagnostics")]
+            memory_observation: observe_host_texture(serial, false, 0, 0),
         }
     }
 
@@ -4986,6 +4999,7 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
@@ -4993,21 +5007,56 @@ impl HostTexture {
             filled: false,
             tiled: Some(tiled),
             base: 0,
-            serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+            serial,
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: None,
             _overflow_tiles: None,
+            #[cfg(feature = "diagnostics")]
+            memory_observation: observe_host_texture(serial, false, 0, 0),
         }
     }
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn observe_host_texture(serial: u64, dedicated: bool, bytes: u64, native: usize) -> Option<crate::memory_snapshot::runtime::Observation> {
+    use crate::memory_snapshot::{Capacity, CapacityKind, Owner, runtime::{Observation, Storage}};
+    let storage = if dedicated {
+        Storage::Dedicated((bytes != 0 && bytes != u64::MAX).then_some(Capacity {
+            bytes, kind: CapacityKind::D3d12AllocationInfo,
+        }))
+    } else {
+        crate::memory_snapshot::runtime::native_storage(native)
+    };
+    Observation::new(Owner::HostTexture, serial, None, storage, Storage::Absent)
+}
+
+#[cfg(windows)]
+fn detach_host(made: Option<Made>) -> Option<Made> {
+    #[cfg(feature = "diagnostics")]
+    if let Some((host, twin)) = &made {
+        if let Some(observation) = &host.memory_observation {
+            observation.retire();
+        }
+        if let Some(twin) = twin {
+            for texture in std::iter::once(&twin.colour).chain(twin.plane.iter()) {
+                if let Some(observation) = &texture.memory_observation {
+                    observation.retire();
+                }
+            }
+        }
+    }
+    made
 }
 
 #[cfg(windows)]
 impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
+        #[cfg(feature = "diagnostics")]
+        drop(self.memory_observation.take());
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         if self.filled {
@@ -5100,7 +5149,7 @@ fn host_texture(
     state: u32,
     clear: *const c_void,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false, None).map(|(t, _)| t)
+    host_texture_as(desc, state, clear, false, None).map(|(t, _, _)| t)
 }
 
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
@@ -5112,7 +5161,7 @@ fn host_texture_as(
     clear: *const c_void,
     reserved: bool,
     alias: Option<(usize, u64)>,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<(crate::alias_rt::AliasFootprint, crate::alias_rt::OverflowLease)>)> {
+) -> Option<TextureStorage> {
     try_host_texture(desc, state, clear, reserved, alias)
         .inspect_err(crate::residency::allocation_error)
         .ok()
@@ -5120,10 +5169,13 @@ fn host_texture_as(
 }
 
 #[cfg(windows)]
-type TextureAllocation = windows::core::Result<Option<(
+type TextureStorage = (
     windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     Option<(crate::alias_rt::AliasFootprint, crate::alias_rt::OverflowLease)>,
-)>>;
+    bool, // a committed allocation independent of the texture pool and tile heaps
+);
+#[cfg(windows)]
+type TextureAllocation = windows::core::Result<Option<TextureStorage>>;
 
 #[cfg(windows)]
 fn try_host_texture(
@@ -5206,7 +5258,7 @@ fn try_host_texture(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Ok(Some((t, None)));
+        return Ok(Some((t, None, false)));
     }
     // Physical-page transient RT/DS/UAV aliasing (`crate::alias_rt`): mirror
     // the title's XMemMapPhysicalPages aliasing onto shared Tier-2 heap tiles.
@@ -5228,7 +5280,7 @@ fn try_host_texture(
             crate::host::name(&t, || {
                 format!("aliased RT {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
             });
-            return Ok(Some((t, Some((fp, overflow)))));
+            return Ok(Some((t, Some((fp, overflow)), false)));
         }
     }
     let mut texture: Option<ID3D12Resource> = None;
@@ -5291,7 +5343,7 @@ fn try_host_texture(
             crate::host::hot(&host.device, t);
         }
     }
-    Ok(texture.map(|t| (t, None)))
+    Ok(texture.map(|t| (t, None, !reserved)))
 }
 
 /// The host copy of title texture `this` if it is made and was made
@@ -5406,7 +5458,7 @@ impl Resource {
     fn take_unmapped_host(&self, made: &mut Option<Made>) -> Option<Made> {
         let Backing::Address(address) = self.backing else { return None };
         let size = usize::try_from(layout_footprint(&self.desc, &texture_layout(&self.desc)?)?.size).ok()?;
-        take_if_unmapped(address as usize, size, made)
+        detach_host(take_if_unmapped(address as usize, size, made))
     }
 
     fn data(&self) -> *mut u8 {
@@ -5512,12 +5564,7 @@ impl Drop for Resource {
                 }
             }
         }
-        let made = self
-            .host
-            .made
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let made = detach_host(self.host.made.get_mut().unwrap_or_else(|e| e.into_inner()).take());
         #[cfg(feature = "diagnostics")]
         if made
             .as_ref()

@@ -14,6 +14,10 @@ mod heap_budget;
 #[path = "run/checkpoint.rs"]
 mod checkpoint;
 
+#[cfg(all(windows, feature = "diagnostics"))]
+#[path = "run/resource_memory.rs"]
+mod resource_memory;
+
 /// The image folder `images` with `suffix` added to its name, made if it is
 /// missing: an image patched further goes beside the others.
 fn image_folder_with(images: &Path, suffix: &str) -> Result<std::path::PathBuf> {
@@ -354,6 +358,8 @@ pub fn run(
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
+    #[cfg(feature = "diagnostics")]
+    let _memory_capture = execute.then(resource_memory::Capture::from_env).flatten();
     let cfg = victory_core::Config::load()?;
     if let Some(dir) = cfg.prepare_page_files()? {
         victory_hle::modules::xmem::use_page_files(dir);
@@ -696,6 +702,7 @@ pub fn run(
     for (name, dll) in &dlls {
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
+    let _ffx_capture = execute.then(victory_hle::modules::fidelityfx::start_passive_capture_from_env).flatten();
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     // The title's FidelityFX calls go through ours when DLSS or frame
     // generation is on (bound as before otherwise).

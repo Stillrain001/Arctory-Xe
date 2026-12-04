@@ -120,6 +120,8 @@ pub(crate) struct Shadow {
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
+    #[cfg(feature = "diagnostics")]
+    memory_observation: Option<crate::memory_snapshot::runtime::Observation>,
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
@@ -162,7 +164,12 @@ pub(crate) struct Shadow {
 /// and the upload checker still need a D3D12 resource.
 enum CardCpu {
     Shared(ID3D12Resource),
-    Private { address: usize, size: u64 },
+    Private {
+        address: usize,
+        size: u64,
+        #[cfg(feature = "diagnostics")]
+        memory_backing: Option<crate::memory_snapshot::BackingId>,
+    },
     File { _storage: crate::fileback::MappedStorage, size: u64 },
 }
 
@@ -206,7 +213,12 @@ impl CardCpu {
             let data = unsafe { VirtualAlloc(std::ptr::null(), usize::try_from(size).ok()?, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
             if !data.is_null() {
                 PRIVATE_CPU_BYTES.fetch_add(size, Ordering::Relaxed);
-                return Some((Self::Private { address: data as usize, size }, data.cast()));
+                return Some((Self::Private {
+                    address: data as usize,
+                    size,
+                    #[cfg(feature = "diagnostics")]
+                    memory_backing: None,
+                }, data.cast()));
             }
         }
         let (buffer, data) = host()?.shared_buffer(size)?;
@@ -220,11 +232,15 @@ impl CardCpu {
 
 impl Drop for CardCpu {
     fn drop(&mut self) {
-        if let Self::Private { address, size } = self {
+        if let Self::Private { address, size, .. } = self {
             use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
             // SAFETY: the base of this mirror's VirtualAlloc reservation, released once.
-            unsafe { VirtualFree(*address as *mut _, 0, MEM_RELEASE) };
+            let _freed = unsafe { VirtualFree(*address as *mut _, 0, MEM_RELEASE) };
             PRIVATE_CPU_BYTES.fetch_sub(*size, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            if let Self::Private { memory_backing: Some(backing), .. } = self {
+                crate::memory_snapshot::runtime::private_free(*backing, _freed != 0);
+            }
         } else if let Self::File { size, .. } = self {
             FILE_CPU_BYTES.fetch_sub(*size, Ordering::Relaxed);
         }
@@ -1137,7 +1153,7 @@ fn card_late_windows() {
             to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
         }
         shadow.frames.store(old.frames.load(Ordering::Relaxed), Ordering::Relaxed);
-        made.push((key, old, Arc::new(shadow)));
+        made.push((key, old, Arc::new(shadow.observe_memory(true))));
     }
     let mut moved = Vec::new();
     let mut unused = Vec::new();
@@ -1148,6 +1164,7 @@ fn card_late_windows() {
             if map.get(&key).is_some_and(|s| Arc::ptr_eq(s, &old)) && Arc::strong_count(&old) == 2 {
                 carded(&shadow);
                 map.insert(key, shadow);
+                old.retire_memory();
                 moved.push(old);
             } else {
                 unused.push(shadow);
@@ -5153,6 +5170,8 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        drop(self.memory_observation.take());
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`); counted as directly backed.
             crate::inplace::gone(self.window, self.len);
@@ -5624,7 +5643,7 @@ pub(crate) fn let_go_idle() {
             })
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        idle.into_iter().filter_map(|key| map.remove(&key).inspect(|shadow| shadow.retire_memory())).collect()
     };
     card_late_windows();
     if !gone.is_empty() {
@@ -5867,6 +5886,50 @@ impl Shadow {
         self.id
     }
 
+    fn observe_memory(self, _loose: bool) -> Self {
+        #[allow(unused_mut)]
+        let mut shadow = self;
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::memory_snapshot::{Owner, runtime::{Observation, Storage}};
+            let owner = if _loose { Owner::LooseMirror } else { Owner::RegisteredMirror };
+            // The two BAR branches allocate a dedicated committed resource.
+            // Shared buffers may instead come from a heap piece or the ahead pool.
+            use windows::core::Interface;
+            let primary = if shadow.mapped {
+                Storage::Dedicated(None)
+            } else {
+                crate::memory_snapshot::runtime::native_storage(shadow.buffer.as_raw() as usize)
+            };
+            let cpu = match shadow.card.as_ref().map(|card| &card.staging) {
+                Some(CardCpu::Private { size, .. }) => Storage::PrivateRequest(*size),
+                Some(CardCpu::Shared(buffer)) => crate::memory_snapshot::runtime::native_storage(buffer.as_raw() as usize),
+                Some(_) => Storage::Unresolved,
+                None => Storage::Absent,
+            };
+            shadow.memory_observation = Observation::new(owner, shadow.id, Some(shadow.len), primary, cpu);
+            if let Some(CardCpu::Private { memory_backing, .. }) = shadow.card.as_mut().map(|card| &mut card.staging) {
+                *memory_backing = shadow.memory_observation.as_ref().and_then(Observation::cpu);
+            }
+        }
+        shadow
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn registered_memory_resource(&self) -> Option<crate::memory_snapshot::ResourceId> {
+        if self.window {
+            return None;
+        }
+        self.memory_observation.as_ref()?.recordable_resource()
+    }
+
+    fn retire_memory(&self) {
+        #[cfg(feature = "diagnostics")]
+        if let Some(observation) = &self.memory_observation {
+            observation.retire();
+        }
+    }
+
     /// Whether it is no copy but title memory in place (`crate::inplace`).
     pub(crate) fn in_place(&self) -> bool {
         self.place.is_some()
@@ -6003,6 +6066,8 @@ impl Shadow {
             fallback: (0, crate::residency::Fallback::ViewCopy),
             before_me: Mutex::default(),
             taken_over: Default::default(),
+            #[cfg(feature = "diagnostics")]
+            memory_observation: None,
         }
     }
 
@@ -8534,6 +8599,9 @@ impl Buffers {
                 shadow: None,
             },
         ) {
+            if let Some(shadow) = &prev.shadow {
+                shadow.retire_memory();
+            }
             let old_len = prev.end - start;
             if old_len == len {
                 return;
@@ -8545,6 +8613,9 @@ impl Buffers {
 
     fn remove(&mut self, resource: usize, start: u64) -> Option<Entry> {
         let removed = self.map.remove(&(start, resource))?;
+        if let Some(shadow) = &removed.shadow {
+            shadow.retire_memory();
+        }
         self.decrement_size(removed.end - start);
         Some(removed)
     }
@@ -8725,8 +8796,15 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             let key = (shadow.start, shadow.len);
             if map.get(&key).is_some_and(|s| Arc::ptr_eq(s, shadow)) {
                 map.remove(&key);
+                shadow.retire_memory();
             } else {
-                map.retain(|_, s| !Arc::ptr_eq(s, shadow));
+                map.retain(|_, s| {
+                    let keep = !Arc::ptr_eq(s, shadow);
+                    if !keep {
+                        s.retire_memory();
+                    }
+                    keep
+                });
             }
         }
     }
@@ -8736,11 +8814,13 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             let key = (shadow.start, shadow.len as usize);
             if state.map.get(&key).is_some_and(|e| e.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, shadow))) {
                 if let Some(entry) = state.map.get_mut(&key) {
+                    shadow.retire_memory();
                     entry.shadow = None;
                 }
             } else {
                 for entry in state.map.values_mut() {
                     if entry.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, shadow)) {
+                        shadow.retire_memory();
                         entry.shadow = None;
                     }
                 }
@@ -9012,13 +9092,13 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
-            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
+            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false).observe_memory(false));
             remember_placed(&shadow);
             entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
         }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
+            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false).observe_memory(false));
             remember_placed(&shadow);
             entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
@@ -9043,7 +9123,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
             shadow.mapped = true;
             *shadow.wc.get_mut() = 2;
-            entry.shadow = Some(Arc::new(shadow));
+            entry.shadow = Some(Arc::new(shadow.observe_memory(false)));
             return BufferHit::Found(entry.shadow.clone());
         }
         let admission = card_admission(size);
@@ -9053,7 +9133,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         if admission.is_err()
             && let Some(placed) = crate::inplace::place_fallback(key.0, len, false)
         {
-            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
+            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false).observe_memory(false));
             remember_placed(&shadow);
             entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
@@ -9101,7 +9181,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             shadow.fallback = (size, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
             crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
         }
-        let shadow = Arc::new(shadow);
+        let shadow = Arc::new(shadow.observe_memory(false));
         if shadow.card.is_some() {
             carded(&shadow);
         }
@@ -9367,7 +9447,7 @@ fn let_go_taken_over() {
             .filter(|(_, s)| Arc::strong_count(s) == 1 && crate::host::references(&s.buffer) == 1)
             .map(|(&key, _)| key)
             .collect();
-        let gone: Vec<Arc<Shadow>> = free.into_iter().filter_map(|key| map.remove(&key)).collect();
+        let gone: Vec<Arc<Shadow>> = free.into_iter().filter_map(|key| map.remove(&key).inspect(|shadow| shadow.retire_memory())).collect();
         TAKEN_OVER_N.store(map.len() as u64, Ordering::Relaxed);
         gone
     };
@@ -9597,7 +9677,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        let shadow = Arc::new(Shadow::placed(placed, start, len, true).observe_memory(true));
         remember_placed(&shadow);
         return Some(shadow);
     }
@@ -9609,7 +9689,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
-        return Some(Arc::new(shadow));
+        return Some(Arc::new(shadow.observe_memory(true)));
     }
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the CPU's side beside it. With `card_late`, later.
@@ -9620,7 +9700,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     if admission.as_ref().is_some_and(|a| a.is_err())
         && let Some(placed) = crate::inplace::place_fallback(start, len, true)
     {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        let shadow = Arc::new(Shadow::placed(placed, start, len, true).observe_memory(true));
         remember_placed(&shadow);
         return Some(shadow);
     }
@@ -9661,7 +9741,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         shadow.fallback = (len, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
         crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
     }
-    let shadow = Arc::new(shadow);
+    let shadow = Arc::new(shadow.observe_memory(true));
     if shadow.card.is_some() {
         carded(&shadow);
     }
@@ -9731,6 +9811,7 @@ fn grown(address: u64, end: u64, unsized_ask: bool, note: &dyn Fn(&Shadow)) -> O
     if let Some((key, old)) = now {
         use windows::core::Interface;
         map.remove(&key);
+        old.retire_memory();
         // A copy, not taken: a thread that got `old` from `find` before
         // this may still bring it up to date, and must forward to them.
         let before = chained(&old.before_me.lock().unwrap_or_else(|e| e.into_inner()), &old);

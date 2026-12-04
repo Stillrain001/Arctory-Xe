@@ -65,6 +65,8 @@ const RTV_RING: u32 = 1024;
 
 #[cfg(feature = "diagnostics")]
 use crate::diagnostics::{WaitOutcome, direct_host};
+#[cfg(feature = "diagnostics")]
+use crate::memory_snapshot::{RecordingEvent, RecordingId, runtime as memory_events};
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DirectSignal {
@@ -2582,6 +2584,10 @@ pub(crate) struct HostList {
     list7: Option<ID3D12GraphicsCommandList7>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    #[cfg(feature = "diagnostics")]
+    memory_list: u64,
+    #[cfg(feature = "diagnostics")]
+    memory_generation: std::sync::atomic::AtomicU64,
     pub(crate) queries: Mutex<crate::query::Recording>,
     query_readback: OnceLock<Option<(ID3D12Resource, usize)>>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -3689,6 +3695,8 @@ impl Drop for Counted {
 /// A chunk of scratch/upload memory for lists: the buffer, its mapping, its
 /// cached GPU virtual address, and whether it uses CPU write-back (`L0`) memory.
 struct Chunk {
+    #[cfg(feature = "diagnostics")]
+    memory_observation: Option<memory_events::Observation>,
     buffer: ID3D12Resource,
     data: usize,
     gpu: u64,
@@ -3907,6 +3915,8 @@ fn take_chunk_kind(host: &Host, size: u64, wb: bool, shared: bool) -> Option<(Ch
             ALIVE[3].fetch_sub(1, Ordering::Relaxed);
             ALIVE[4].fetch_sub(size, Ordering::Relaxed);
             ALIVE[5].fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            if let Some(observation) = &chunk.memory_observation { observation.idle(false); }
             return Some((chunk, size));
         }
     }
@@ -3922,6 +3932,8 @@ fn take_chunk_kind(host: &Host, size: u64, wb: bool, shared: bool) -> Option<(Ch
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
     let chunk = Chunk {
+        #[cfg(feature = "diagnostics")]
+        memory_observation: memory_events::native_logical(crate::memory_snapshot::Owner::Scratch, buffer.as_raw() as usize, size),
         buffer,
         data: data as usize,
         gpu,
@@ -3964,6 +3976,8 @@ fn give_chunks_to(chunks: Vec<(Chunk, u64)>, shared: bool) {
         let pool = if shared { &SPARE_SHARED } else { &SPARE };
         let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
+            #[cfg(feature = "diagnostics")]
+            let resource = chunk.memory_observation.as_ref().map(memory_events::Observation::resource);
             let back = if scratch_pool() {
                 let limit = if keep_freed() && !crate::residency::limited_host_ram() {
                     SPARE_KEPT
@@ -3977,6 +3991,8 @@ fn give_chunks_to(chunks: Vec<(Chunk, u64)>, shared: bool) {
             };
             match back {
                 None => {
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(resource) = resource { memory_events::logical_idle(resource, true); }
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
                 }
@@ -4065,6 +4081,10 @@ fn upload_pool_most() -> u64 {
 
 fn take_upload(shared: bool, class: u64) -> Option<Chunk> {
     UPLOAD_SPARE[usize::from(shared)].lock().unwrap_or_else(|e| e.into_inner()).take_if(class, |c| !c.wb)
+        .inspect(|_chunk| {
+            #[cfg(feature = "diagnostics")]
+            if let Some(observation) = &_chunk.memory_observation { observation.idle(false); }
+        })
 }
 
 /// The copy sources of a list whose submissions have run.
@@ -4075,8 +4095,14 @@ fn give_uploads(pooled: Vec<(Chunk, u64, bool)>) {
     let most = upload_pool_most();
     let mut freed = Vec::new();
     for (chunk, class, shared) in pooled {
-        if let Some(chunk) = UPLOAD_SPARE[usize::from(shared)].lock().unwrap_or_else(|e| e.into_inner()).give(chunk, class, most) {
+        #[cfg(feature = "diagnostics")]
+        let resource = chunk.memory_observation.as_ref().map(memory_events::Observation::resource);
+        let mut spare = UPLOAD_SPARE[usize::from(shared)].lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(chunk) = spare.give(chunk, class, most) {
             freed.push(chunk);
+        } else {
+            #[cfg(feature = "diagnostics")]
+            if let Some(resource) = resource { memory_events::logical_idle(resource, true); }
         }
     }
     // Freed outside the lock.
@@ -4878,6 +4904,9 @@ struct Deferred {
     framegen_camera: crate::streamline::fsr::camera::Recording,
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    // Dropped after copies, so the end of the hold is recorded after their destructors.
+    #[cfg(feature = "diagnostics")]
+    memory_recording: memory_events::RecordingTrace,
     uploads: Vec<ID3D12Resource>,
     /// Copy sources from [`HostList::upload`]'s pool: the buffer, its size
     /// class, whether it is a shared buffer. Given back to the pool when the
@@ -4988,7 +5017,11 @@ impl Deferred {
         uav_pool::retire_uavs(uavs);
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        self.memory_recording.begin_release();
         self.copies.clear();
+        #[cfg(feature = "diagnostics")]
+        self.memory_recording.finish_release();
         self.uploads.clear();
         self.prelude_uploads.clear();
         self.upload_bytes = 0;
@@ -5023,6 +5056,8 @@ impl Drop for Deferred {
         uav_pool::retire_uavs(uavs);
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        self.memory_recording.begin_release();
     }
 }
 
@@ -6937,6 +6972,8 @@ pub(crate) fn land_before_remap(address: u64, len: u64) {
 
 /// [`settle_now`] at a present, and for a fence the title blocks on.
 pub(crate) fn settle_for_present() {
+    #[cfg(feature = "diagnostics")]
+    let _older_work = crate::timeline::correlation::Context::default().enter();
     settle_now(WHY_SYNC);
 }
 pub(crate) fn settle_for_fence() {
@@ -7803,6 +7840,11 @@ fn late_line(frames: f64) {
     log_blame(frames);
     #[cfg(feature = "diagnostics")]
     fill_wait::log(frames);
+    // RUN83 诊断：跨 list 连续写汇总（每帧率行一次，非热路径）。
+    #[cfg(feature = "diagnostics")]
+    if let Some(text) = crate::diagnostics::direct_host::cross_list::summary() {
+        tracing::info!("  {text}");
+    }
     if late_exact() {
         let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
         tracing::info!(
@@ -7867,7 +7909,7 @@ mod upq;
 #[cfg(feature = "diagnostics")]
 mod stamps;
 #[cfg(feature = "diagnostics")]
-pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
+pub(crate) use stamps::{timeline_ready, timeline_stamps};
 
 #[cfg(test)]
 mod late_tests {
@@ -8355,6 +8397,10 @@ impl Host {
                 list7: list.cast::<ID3D12GraphicsCommandList7>().ok(),
                 list,
                 deferred: Mutex::default(),
+                #[cfg(feature = "diagnostics")]
+                memory_list: memory_events::list_id(),
+                #[cfg(feature = "diagnostics")]
+                memory_generation: std::sync::atomic::AtomicU64::new(0),
                 scratch: Mutex::default(),
                 shared_scratch: Mutex::new(Scratch::shared()),
                 states: Mutex::default(),
@@ -8709,6 +8755,13 @@ impl Host {
                     // Track only writes recorded in this list. The preceding DIRECT
                     // submission has completed its buffer-state decay before this runs.
                     let mut writes = std::collections::HashMap::new();
+                    // RUN83 诊断：跨 list 连续写计数（仅统计，不改状态/Barrier）。
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(list_id) = sync._direct_trace.as_ref().and_then(|t| t.identity()) {
+                        for (shadow, _) in &dirty {
+                            crate::diagnostics::direct_host::cross_list::note_write(shadow, list_id, 0);
+                        }
+                    }
                     if let Some(looks) = &looks {
                         for (shadow, _) in &dirty {
                             if looks.hold(shadow) {
@@ -10367,7 +10420,7 @@ impl Host {
         };
         awake::sent(&self.device);
         #[cfg(feature = "diagnostics")]
-        crate::timeline::sent(sending, h.fence, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
+        crate::timeline::sent(sending, h.fence, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE), signalled.as_ref().ok().and_then(|s| s.end));
         self.card_sent();
         if let Err(e) = signalled {
             fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
@@ -10742,6 +10795,17 @@ impl Host {
         // The plan for two queues: the textures' states before the preludes
         // move them.
         let probe = two_queues::on().then(|| two_queues::probe(runs));
+        #[cfg(feature = "diagnostics")]
+        let memory_recording = if !memory_events::enabled() {
+            None
+        } else if !late && !publish && runs.len() == 1 && probe.is_none() && !self::timing() {
+            runs[0].memory_recording()
+        } else {
+            for recording in runs.iter().filter_map(|list| list.memory_recording()) {
+                memory_events::recording_event(RecordingEvent::UnsupportedSubmission(recording));
+            }
+            None
+        };
         next("submit: the sweep");
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
@@ -10879,6 +10943,8 @@ impl Host {
         }
         let recorded = record_preludes(&pending_preludes);
         let mut recorded_iter = pending_preludes.into_iter().zip(recorded).peekable();
+        #[cfg(feature = "diagnostics")]
+        let mut memory_member = None;
         for (run_idx, list) in runs.iter().enumerate() {
             firsts.push(lists.len());
             if let Some((_, prelude)) = recorded_iter.next_if(|((idx, _), _)| *idx == run_idx)
@@ -10887,6 +10953,11 @@ impl Host {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
+            #[cfg(feature = "diagnostics")]
+            if memory_recording.is_some() {
+                // Observe the successful base-interface cast the production path already made.
+                memory_member = lists.last().and_then(Option::as_ref).map(Interface::as_raw);
+            }
         }
         batch.fill();
         next("submit: the last refreshes");
@@ -11073,7 +11144,7 @@ impl Host {
             };
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
-            crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
+            crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE), signalled.as_ref().ok().and_then(|s| s.end));
             self.card_sent();
             next("submit: noting what is in the air");
             if let Err(e) = signalled {
@@ -11114,6 +11185,8 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let (cuts, groups): (&[usize], usize) = (&[], 1);
         submitting(2, runs.len());
+        #[cfg(feature = "diagnostics")]
+        let mut memory_submitted = false;
         for (i, (game, compare)) in submission_batches(&lists, compare_at, cuts.iter().copied()).take(groups).enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -11130,12 +11203,36 @@ impl Host {
                     Err(e) => fail(format_args!("host submission could not be followed by a fence signal ({e})")),
                 };
                 #[cfg(feature = "diagnostics")]
-                crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
+                let memory_point = memory_recording.and_then(|recording| {
+                    if groups == 1 && runs[0].memory_recording() == Some(recording)
+                        && memory_member.is_some_and(|raw| game.iter().flatten().any(|list| list.as_raw() == raw))
+                    {
+                        let point = memory_events::direct_point(*submitted);
+                        memory_events::recording_event(RecordingEvent::Submitted {
+                            submission: this_submission, recording, point,
+                        });
+                        Some(point)
+                    } else {
+                        memory_events::recording_event(RecordingEvent::UnsupportedSubmission(recording));
+                        None
+                    }
+                });
+                #[cfg(feature = "diagnostics")]
+                // One bracket covers the whole submission. In per-list timing mode
+                // no individual signal represents the bracket's list group.
+                crate::timeline::sent(sending, *submitted, stamp.filter(|_| groups == 1),
+                    two_queues::title_kind() == Some(two_queues::COMPUTE), signal.end);
                 working(false);
                 {
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(Some(*submitted));
                     wait_host_fence(&self.fence, *submitted, self.event, "host submission", signal);
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(point) = memory_point {
+                        // The existing wait verifies the target and rejects device removal.
+                        memory_events::recording_event(RecordingEvent::FenceReached { submission: this_submission, point });
+                        memory_submitted = true;
+                    }
                 }
                 stood(started);
                 working(true);
@@ -11249,6 +11346,10 @@ impl Host {
         }
         batch.give_back();
         working(was_working);
+        #[cfg(feature = "diagnostics")]
+        if memory_submitted {
+            memory_events::recording_event(RecordingEvent::SubmissionFinished { submission: this_submission });
+        }
         None
     }
 
@@ -11774,6 +11875,16 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        #[cfg(feature = "diagnostics")]
+        if let Some(recording) = self.memory_recording() {
+            memory_events::recording_event(RecordingEvent::Closed(recording));
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn memory_recording(&self) -> Option<RecordingId> {
+        let generation = self.memory_generation.load(Ordering::Acquire);
+        (generation != 0).then_some(RecordingId { list: self.memory_list, generation })
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -11925,7 +12036,12 @@ impl HostList {
             coming.wait();
         }
         self.recycle_read_backs();
-        self.deferred().clear();
+        {
+            let mut deferred = self.deferred();
+            deferred.clear();
+            #[cfg(feature = "diagnostics")]
+            self.memory_generation.store(0, Ordering::Release);
+        }
         self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
         if crate::query::enabled() {
             *self.queries.lock().unwrap_or_else(|e| e.into_inner()) = crate::query::Recording::default();
@@ -12881,6 +12997,11 @@ impl HostList {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
+            #[cfg(feature = "diagnostics")]
+            if self.memory_list != 0 && let Some(resource) = shadow.registered_memory_resource() {
+                let generation = deferred.memory_recording.hold(self.memory_list, resource);
+                self.memory_generation.store(generation, Ordering::Release);
+            }
         }
     }
 
@@ -12971,7 +13092,11 @@ impl HostList {
                     {
                         // SAFETY: a live buffer.
                         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-                        Chunk { buffer, data: data as usize, gpu, wb: false }
+                        Chunk {
+                            #[cfg(feature = "diagnostics")]
+                            memory_observation: memory_events::native_logical(crate::memory_snapshot::Owner::Upload, buffer.as_raw() as usize, class),
+                            buffer, data: data as usize, gpu, wb: false,
+                        }
                     }
                 }
             };
@@ -15834,6 +15959,8 @@ mod present_aside {
     }
 
     struct Job {
+        #[cfg(feature = "diagnostics")]
+        source: crate::timeline::correlation::Context,
         chain: IDXGISwapChain3,
         tearing: bool,
         frame: u64,
@@ -16108,7 +16235,7 @@ mod present_aside {
 
     /// Hands a present of `chain` to the thread (after [`wait`]: none is under way).
     pub(super) fn hand(chain: IDXGISwapChain3, tearing: bool, frame: u64) {
-        hand_job(Job { chain, tearing, frame, copy: None, handed: 0, waited: 0, scene: false });
+        hand_job(Job { #[cfg(feature = "diagnostics")] source: crate::timeline::correlation::current(), chain, tearing, frame, copy: None, handed: 0, waited: 0, scene: false });
     }
 
     fn hand_job(mut job: Job) {
@@ -16171,6 +16298,8 @@ mod present_aside {
 
     /// The present itself; whether one that may tear was refused (and made again without).
     fn present(job: &Job, pace: &mut Pace) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let _source = job.source.enter();
         let began = trace_to().map(|_| stamp());
         if let Some(c) = &job.copy {
             let copied = copy_in(&job.chain, c);
@@ -16189,7 +16318,7 @@ mod present_aside {
         let paced = pace.wait(&job.chain, job.scene);
         let called = began.map(|_| stamp());
         // SAFETY: the swap chain's own call, by the one thread that uses it now.
-        let shown = unsafe { job.chain.Present(0, if job.tearing && !paced { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }) };
+        let shown = unsafe { crate::timeline::dxgi_present(|| job.chain.Present(0, if job.tearing && !paced { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) })) };
         pace.presented();
         if let (Some(began), Some(called)) = (began, called) {
             let returned = stamp();
@@ -16211,7 +16340,7 @@ mod present_aside {
         if shown.is_err() && job.tearing {
             tracing::warn!(code = %shown, frame = job.frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
             // SAFETY: as above.
-            let _ = unsafe { job.chain.Present(0, DXGI_PRESENT(0)) };
+            let _ = unsafe { crate::timeline::dxgi_present(|| job.chain.Present(0, DXGI_PRESENT(0))) };
             refused = true;
         } else if shown.is_err() {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -16343,6 +16472,8 @@ mod present_aside {
             // SAFETY: a fence of ours, after the frame's lists on the main queue.
             let _ = unsafe { main.Signal(&self.drawn, self.at) };
             hand_job(Job {
+                #[cfg(feature = "diagnostics")]
+                source: crate::timeline::correlation::current(),
                 chain: chain.clone(),
                 tearing,
                 frame,
@@ -17793,7 +17924,7 @@ impl Host {
                 present_aside::hand(p.swap_chain.clone(), p.presents_tearing, frame);
                 windows::core::HRESULT(0)
             } else {
-                p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) })
+                crate::timeline::dxgi_present(|| p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }))
             };
             let mut retry = None;
             if shown.is_err() && p.presents_tearing {
@@ -17801,7 +17932,7 @@ impl Host {
                 // were not shown. The rest of the run presents at the next refresh.
                 tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
                 p.presents_tearing = false;
-                retry = Some(p.swap_chain.Present(0, DXGI_PRESENT(0)).0);
+                retry = Some(crate::timeline::dxgi_present(|| p.swap_chain.Present(0, DXGI_PRESENT(0))).0);
             } else if shown.is_err() && !p.present_refused {
                 p.present_refused = true;
                 tracing::warn!(code = %shown, frame, "a present was refused (logged once)");

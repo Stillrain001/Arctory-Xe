@@ -279,6 +279,8 @@ pub(crate) struct Piece {
     block: usize,
     start: u64,
     len: u64,
+    #[cfg(feature = "diagnostics")]
+    memory_lease: Option<crate::memory_snapshot::LeaseId>,
 }
 
 struct Block<B> {
@@ -295,7 +297,12 @@ struct Block<B> {
     since: u64,
     /// Bytes of its pieces taken and not free again (resting ones count).
     held: u64,
+    #[cfg(feature = "diagnostics")]
+    memory_backing: Option<crate::memory_snapshot::BackingId>,
 }
+
+#[derive(Clone, Copy)]
+enum MemoryPool { Texture, Shared, Upload, Staging }
 
 struct Pool<B> {
     /// `None`: a block let go, its place to be used again.
@@ -312,6 +319,8 @@ struct Pool<B> {
     /// Blocks being made ahead by a thread outside the lock ([`take_from`]),
     /// counted as empty ones so that no two threads make the same one.
     making_ahead: usize,
+    #[cfg(feature = "diagnostics")]
+    memory_kind: Option<crate::memory_snapshot::HeapKind>,
 }
 
 impl<B: Clone> Pool<B> {
@@ -320,7 +329,27 @@ impl<B: Clone> Pool<B> {
     }
 
     const fn with_budget(most: usize, budget: &'static AtomicUsize) -> Pool<B> {
-        Pool { blocks: Vec::new(), free_bytes: 0, resting: VecDeque::new(), spare: 0, most, budget, retry_growth_at: 0, making_ahead: 0 }
+        Pool { blocks: Vec::new(), free_bytes: 0, resting: VecDeque::new(), spare: 0, most, budget, retry_growth_at: 0, making_ahead: 0,
+            #[cfg(feature = "diagnostics")]
+            memory_kind: None,
+        }
+    }
+
+    const fn observed(self, _kind: MemoryPool) -> Self {
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::memory_snapshot::HeapKind;
+            let mut pool = self;
+            pool.memory_kind = Some(match _kind {
+                MemoryPool::Texture => HeapKind::Texture,
+                MemoryPool::Shared => HeapKind::Shared,
+                MemoryPool::Upload => HeapKind::Upload,
+                MemoryPool::Staging => HeapKind::Staging,
+            });
+            pool
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        self
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -457,7 +486,10 @@ impl<B: Clone> Pool<B> {
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
         block.held += len;
-        Some((Piece { block: i, start, len }, block.memory.clone(), again))
+        Some((Piece { block: i, start, len,
+            #[cfg(feature = "diagnostics")]
+            memory_lease: block.memory_backing.and_then(|parent| crate::memory_snapshot::runtime::lease(parent, start, len)),
+        }, block.memory.clone(), again))
     }
 
     fn add(&mut self, memory: B, size: u64, made: u64) -> usize {
@@ -468,12 +500,19 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(size), size, used_to: 0, made, since: crate::host::now_ms(), held: 0 });
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(size), size, used_to: 0, made, since: crate::host::now_ms(), held: 0,
+            #[cfg(feature = "diagnostics")]
+            memory_backing: self.memory_kind.and_then(|kind| crate::memory_snapshot::runtime::heap(kind, size)),
+        });
         self.free_bytes += size;
         i
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
+        #[cfg(feature = "diagnostics")]
+        if let Some(id) = piece.memory_lease {
+            crate::memory_snapshot::runtime::pool_event(crate::memory_snapshot::PoolEvent::Resting(id));
+        }
         self.resting.push_back((now + REST, piece));
     }
 
@@ -491,6 +530,10 @@ impl<B: Clone> Pool<B> {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
+                #[cfg(feature = "diagnostics")]
+                if let Some(id) = piece.memory_lease {
+                    crate::memory_snapshot::runtime::pool_event(crate::memory_snapshot::PoolEvent::Returned(id));
+                }
                 self.free_bytes += piece.len;
                 block.held = block.held.saturating_sub(piece.len);
                 any |= block.free.whole(block.size);
@@ -508,6 +551,10 @@ impl<B: Clone> Pool<B> {
                         self.free_bytes -= empty.size;
                         LET_GO[0].fetch_add(1, Ordering::Relaxed);
                         LET_GO[1].fetch_add(empty.size, Ordering::Relaxed);
+                        #[cfg(feature = "diagnostics")]
+                        if let Some(id) = empty.memory_backing {
+                            crate::memory_snapshot::runtime::pool_event(crate::memory_snapshot::PoolEvent::HeapDetached(id));
+                        }
                         *block = None;
                     }
                 }
@@ -589,10 +636,10 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT).observed(MemoryPool::Texture));
 /// Blocks of their own for the textures placed at multiples of 4 KiB
 /// ([`small_placement`], [`small_apart`]).
-static SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+static SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT).observed(MemoryPool::Texture));
 
 /// Whether the textures placed at multiples of 4 KiB are cut from blocks of
 /// their own, never beside a texture of 64 KiB multiples
@@ -616,9 +663,9 @@ fn pool_for(alignment: u64, apart: bool) -> (&'static Mutex<Pool<ID3D12Heap>>, b
     let small = apart && alignment < 64 << 10;
     (if small { &SMALL } else { &TEXTURES }, small)
 }
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_budget(STAGING_KEPT, &STAGING_SPARES));
-static UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES));
-static SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES));
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_budget(STAGING_KEPT, &STAGING_SPARES).observed(MemoryPool::Staging));
+static UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES).observed(MemoryPool::Upload));
+static SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES).observed(MemoryPool::Shared));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -849,6 +896,13 @@ pub(crate) fn texture_fullness() -> [u64; 4] {
 /// Part of a block of mapped upload memory, back in the pool when dropped.
 pub(crate) struct StagingPiece(Piece);
 
+#[cfg(feature = "diagnostics")]
+impl StagingPiece {
+    pub(crate) fn memory_lease(&self) -> Option<crate::memory_snapshot::LeaseId> {
+        self.0.memory_lease
+    }
+}
+
 impl Drop for StagingPiece {
     fn drop(&mut self) {
         lock(&STAGING).give(self.0, now());
@@ -956,6 +1010,8 @@ struct Reclaim {
     small: u64,
     /// The pool the piece goes back to.
     to: &'static Mutex<Pool<ID3D12Heap>>,
+    #[cfg(feature = "diagnostics")]
+    native: usize,
 }
 
 struct Methods([*const (); 3]);
@@ -995,6 +1051,10 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             if std::ptr::eq(gone.to, &TEXTURES) || std::ptr::eq(gone.to, &SMALL) {
                 HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
                 counted(gone.piece, gone.small, false);
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some(lease) = gone.piece.memory_lease {
+                crate::memory_snapshot::runtime::detach_native(gone.native, lease);
             }
             lock(gone.to).give(gone.piece, now());
         }
@@ -1201,7 +1261,10 @@ pub(crate) fn is_pooled(texture: &ID3D12Resource) -> bool {
 /// Makes `texture` (a texture or a buffer) give `piece` back to `to` when
 /// the last reference to it goes.
 fn give_back_to(texture: &ID3D12Resource, piece: Piece, small: u64, to: &'static Mutex<Pool<ID3D12Heap>>) {
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, small, to }));
+    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, small, to,
+        #[cfg(feature = "diagnostics")]
+        native: texture.as_raw() as usize,
+    }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -1210,6 +1273,15 @@ fn give_back_to(texture: &ID3D12Resource, piece: Piece, small: u64, to: &'static
             // Never given back: the piece stays taken, nothing is reused
             // under a texture that may be alive.
             std::mem::forget(object);
+            #[cfg(feature = "diagnostics")]
+            if let Some(lease) = piece.memory_lease {
+                crate::memory_snapshot::runtime::pool_event(crate::memory_snapshot::PoolEvent::Unobserved(lease));
+            }
+        } else {
+            #[cfg(feature = "diagnostics")]
+            if let Some(lease) = piece.memory_lease {
+                crate::memory_snapshot::runtime::attach_native(texture.as_raw() as usize, lease);
+            }
         }
     }
 }

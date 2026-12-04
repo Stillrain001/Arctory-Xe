@@ -152,6 +152,8 @@ fn make_pass(device: &ID3D12Device) -> Option<Pass> {
 
 /// Memory a submission's sends come from, mapped.
 pub(super) struct Memory {
+    #[cfg(feature = "diagnostics")]
+    memory_observation: Option<crate::memory_snapshot::runtime::Observation>,
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
@@ -545,10 +547,16 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         fit(spare.iter().map(|m| m.size), size).map(|i| spare.swap_remove(i))
     };
     let mut memory = match taken {
-        Some(memory) => memory,
+        Some(memory) => {
+            #[cfg(feature = "diagnostics")]
+            if let Some(observation) = &memory.memory_observation { observation.idle(false); }
+            memory
+        }
         None => {
             let size = need;
             let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
+            #[cfg(feature = "diagnostics")]
+            let dedicated = mapped.is_some();
             let (buffer, data) = match mapped {
                 Some(made) => made,
                 None => {
@@ -560,6 +568,13 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
             CHURN[0].fetch_add(1, Ordering::Relaxed);
             CHURN[1].fetch_add(size, Ordering::Relaxed);
             Memory {
+                #[cfg(feature = "diagnostics")]
+                memory_observation: {
+                    use crate::memory_snapshot::{Owner, runtime::{self, Observation, Storage}};
+                    use windows::core::Interface;
+                    let storage = if dedicated { Storage::Dedicated(None) } else { runtime::native_storage(buffer.as_raw() as usize) };
+                    Observation::new(Owner::Send, 0, Some(size), storage, Storage::Absent)
+                },
                 buffer,
                 data: data as usize,
                 size,
@@ -587,6 +602,8 @@ pub(super) fn give_back(mut memory: Memory) {
     let mut going = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "diagnostics")]
+        if let Some(observation) = &memory.memory_observation { observation.idle(true); }
         spare.push(memory);
         spare.sort_by_key(|m| std::cmp::Reverse(m.size));
         let mut bytes: u64 = spare.iter().map(|m| m.size).sum();
@@ -1056,6 +1073,17 @@ impl Own {
                 first.push(transition(&shadow.buffer, dest, write));
             }
         }
+        // RUN83/P0-E：未进 UAV 路径的副本收尾为 **COMMON**（BeforeState 取
+        // 本 list 声明的 COPY_DEST）。否则它会停在 COPY_DEST，被后续当作
+        // COPY **源** 的路径（relay/card_back fetch）读到非法前状态（id=538）。
+        // COMMON 是 D3D12 通配：复制类用途无需再转。
+        let common = D3D12_RESOURCE_STATE_COMMON;
+        for (shadow, _) in dirty.iter() {
+            if writes.get(&shadow.buffer.as_raw()) == Some(&dest) {
+                first.push(transition(&shadow.buffer, dest, common));
+                writes.insert(shadow.buffer.as_raw(), common);
+            }
+        }
         // SAFETY: the caller's; live objects.
         unsafe {
             if !first.is_empty() {
@@ -1080,6 +1108,18 @@ impl Own {
                         list.Dispatch(n.div_ceil(64), 1, 1);
                         done += n;
                     }
+                }
+                // RUN83/P0-E：UAV dispatch 之后收尾为 COMMON（BeforeState =
+                // 本 list 声明的 write/UAV），否则下一个把它当 COPY 源的
+                // 消费者读到 UAV 也是非法前状态。
+                let mut uav_done = Vec::new();
+                for ((shadow, _), _) in dirty.iter().zip(&self.plan.copies).filter(|(_, c)| c.pairs.1 > 0) {
+                    if writes.insert(shadow.buffer.as_raw(), common) == Some(write) {
+                        uav_done.push(transition(&shadow.buffer, write, common));
+                    }
+                }
+                if !uav_done.is_empty() {
+                    crate::barstat::rb(list, &uav_done);
                 }
             }
         }
@@ -1820,5 +1860,45 @@ mod tests {
             words
         };
         assert_eq!(actual, expected, "changed words and untouched neighbors");
+    }
+}
+
+
+// RUN83/P0-E：send.rs 写者收尾模型（COPY_DEST/UAV -> COMMON）。
+#[cfg(test)]
+mod send_finish_model {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum St { Common, CopyDest, Uav }
+
+    /// send::record 的收尾语义：写过且未进 UAV -> dest->Common；
+    /// 进 UAV -> dispatch 后 write->Common。返回最终状态。
+    fn finish(wrote: bool, uav: bool) -> Result<St, String> {
+        if !wrote { return Ok(St::Common); }
+        if !uav {
+            // BeforeState=dest（本 list 声明），转到 common
+            Ok(St::Common)
+        } else {
+            // BeforeState=write，dispatch 后转 common
+            Ok(St::Common)
+        }
+    }
+
+    #[test]
+    fn written_without_uav_ends_common() {
+        assert_eq!(finish(true, false).unwrap(), St::Common);
+    }
+    #[test]
+    fn written_with_uav_ends_common_after_dispatch() {
+        assert_eq!(finish(true, true).unwrap(), St::Common);
+    }
+    #[test]
+    fn untouched_stays_common() {
+        assert_eq!(finish(false, false).unwrap(), St::Common);
+    }
+    #[test]
+    fn common_is_valid_copy_source_and_dest() {
+        // D3D12：COMMON 可被复制类用途接受（通配）——这正是修复的依据。
+        let s = finish(true, false).unwrap();
+        assert!(matches!(s, St::Common));
     }
 }

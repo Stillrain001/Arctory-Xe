@@ -36,6 +36,8 @@ macro_rules! once {
 /// A texture's upload state: the staging buffer laid out as the host
 /// texture's subresources, and what was last detiled.
 pub(crate) struct Staging {
+    #[cfg(feature = "diagnostics")]
+    _memory_observation: Option<crate::memory_snapshot::runtime::Observation>,
     /// A buffer of its own, or the block [`Staging::piece`] is part of.
     buffer: ID3D12Resource,
     /// Where in `buffer` it begins (the footprints count from there).
@@ -3276,7 +3278,17 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(upload_bytes, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    let memory_observation = {
+        use crate::memory_snapshot::{Owner, runtime::{self, Observation, Storage}};
+        use windows::core::Interface;
+        let storage = piece.as_ref().and_then(crate::pool::StagingPiece::memory_lease)
+            .map_or_else(|| runtime::native_storage(buffer.as_raw() as usize), Storage::Pooled);
+        Observation::new(Owner::Staging, copy.serial, Some(upload_bytes), storage, Storage::Absent)
+    };
     let s = Arc::new(Staging {
+        #[cfg(feature = "diagnostics")]
+        _memory_observation: memory_observation,
         buffer,
         base,
         _piece: piece,
