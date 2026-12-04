@@ -44,6 +44,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use super::font::{colours, glyph};
 use super::{Host, HostList, transition};
 
+mod localize;
+mod raster;
+
+use localize::{Locale, clip, columns};
+
 const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 const SELECTION_MARKER: [u8; GLYPH.1 as usize] = [
@@ -146,6 +151,11 @@ const ABOUT_FRAMEGEN_RESTART: [&str; 3] = [
     "AFTER THAT IT CHANGES, OR TURNS OFF, LIVE.",
 ];
 const FRAMEGEN: &str = "VICTORY_MENU_FRAMEGEN";
+const FG_TYPE: &str = "VICTORY_MENU_FG_TYPE";
+const DLSS_MODEL: &str = "VICTORY_DLSS_PRESET";
+/// Keep these settings visible during validation without changing the saved values.
+const LOCK_UPSCALING_CONTROLS: bool = true;
+const LOCKED_HELP: &str = "TEMPORARILY LOCKED IN THE F1 MENU.";
 /// The console, and the picture row of each: only the one of the console picked is shown.
 const CONSOLE: &str = "VICTORY_MENU_CONSOLE";
 const X_RES: &str = "VICTORY_MENU_RES";
@@ -238,7 +248,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
     // DLSS Frame Generation where it runs (RTX 40 and later), else AMD's FSR 3 (2X only).
-    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)"), ("fsr4", "FSR 4 (EXPERIMENTAL)")], live: false },
+    Item { var: FG_TYPE, label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)"), ("fsr4", "FSR 4 (EXPERIMENTAL)")], live: false },
     // Frame generation paused while the title works a Bink movie. In the world it does that
     // about every frame, so ON leaves frame generation off for the whole game (streamline.rs).
     Item { var: "VICTORY_MOVIE_GATE", label: "FRAME GEN PAUSED IN MOVIES", values: UNSET_ON, live: false },
@@ -266,7 +276,7 @@ const ITEMS: &[Item] = &[
     // AUTO = what NVIDIA's own override recommends per the mode the picture
     // is actually upscaled at (M for performance, L for ultra performance,
     // K for the rest); DEFAULT is the model the game ships with.
-    Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("auto", "AUTO (BY MODE)"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
+    Item { var: DLSS_MODEL, label: "DLSS MODEL", values: &[("", "DEFAULT"), ("auto", "AUTO (BY MODE)"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
     Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
     Item { var: "VICTORY_SHADOW_LIFT", label: "GRAY SHADOW LIFT", values: &[("0", "0% (OFF)"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "100% (MAX)")], live: true },
     Item { var: "VICTORY_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
@@ -320,7 +330,7 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "MOTION, A LITTLE MORE DELAY ON YOUR INPUT. 2X SHOWS TWICE",
             "THE FRAMES. 3X AND MORE NEED AN RTX 50 CARD (OR A MOD).",
         ],
-        "VICTORY_MENU_FG_TYPE" => [
+        FG_TYPE => [
             "WHICH FRAME GENERATION: DLSS ON RTX 40 AND LATER, OR",
             "AMD FSR 3 ON OLDER CARDS (2X ONLY). AUTO PICKS THE ONE",
             "YOUR CARD RUNS.",
@@ -396,7 +406,7 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "",
         ],
         S_RES => ABOUT_S_RES,
-        "VICTORY_DLSS_PRESET" => [
+        DLSS_MODEL => [
             "THE DLSS MODEL THAT UPSCALES. DEFAULT: THE ONE THE GAME",
             "SHIPS WITH. AUTO: WHAT NVIDIA ADVISES FOR THE DLSS MODE.",
             "OR PICK ONE YOURSELF.",
@@ -840,8 +850,13 @@ fn watch_keys() {
 }
 
 /// The box's size in pixels.
+const fn box_size(scale: u32, cell: (u32, u32)) -> (u32, u32) {
+    ((COLUMNS * cell.0 + 2 * RIM) * scale, (LINES * cell.1 + 2 * RIM) * scale)
+}
+
+#[cfg(test)]
 const fn size(scale: u32) -> (u32, u32) {
-    ((COLUMNS * CELL.0 + 2 * RIM) * scale, (LINES * CELL.1 + 2 * RIM) * scale)
+    box_size(scale, CELL)
 }
 
 /// Maps client-area coordinates `(cx, cy)` inside `(client_w, client_h)` to swap-chain
@@ -866,17 +881,25 @@ struct BoxHit {
 
 /// Maps swap-chain coordinates `(bx, by)` to the visible row (from `visible_rows`, starting at
 /// text line `start_line`) and character column `0..COLUMNS` inside the centered menu box.
+#[cfg(test)]
 fn hit_test_menu_box(
+    pos: (u32, u32), size: (u32, u32), start_line: usize, visible_rows: &[usize],
+) -> Option<BoxHit> {
+    hit_test_with_cell(pos, size, start_line, visible_rows, CELL)
+}
+
+fn hit_test_with_cell(
     (bx, by): (u32, u32),
     (width, height): (u32, u32),
     start_line: usize,
     visible_rows: &[usize],
+    cell: (u32, u32),
 ) -> Option<BoxHit> {
     if width == 0 || height == 0 {
         return None;
     }
     let scale = (height / 540).max(1);
-    let (full_w, full_h) = size(scale);
+    let (full_w, full_h) = box_size(scale, cell);
     let (w, h) = (full_w.min(width), full_h.min(height));
     let (box_x, box_y) = ((width - w) / 2, (height - h) / 2);
     if bx < box_x || bx >= box_x + w || by < box_y || by >= box_y + h {
@@ -887,8 +910,8 @@ fn hit_test_menu_box(
     let (Some(ix), Some(iy)) = (ux.checked_sub(RIM), uy.checked_sub(RIM)) else {
         return None;
     };
-    let col = ix / CELL.0;
-    let line = (iy / CELL.1) as usize;
+    let col = ix / cell.0;
+    let line = (iy / cell.1) as usize;
     if col >= COLUMNS || line >= LINES as usize {
         return None;
     }
@@ -898,8 +921,8 @@ fn hit_test_menu_box(
 }
 
 /// Direction (`-1` or `+1`) for a click at character column `col` on setting row `row`.
-fn setting_step(row: usize, col: u32) -> isize {
-    let lt_col = 2 + ITEMS[row].label.chars().count().max(27) as u32 + 1;
+fn setting_step(row: usize, col: u32, locale: Locale) -> isize {
+    let lt_col = 2 + columns(locale.text(ITEMS[row].label)).max(27) as u32 + 1;
     if col <= lt_col + 1 { -1 } else { 1 }
 }
 
@@ -918,14 +941,37 @@ fn lit(lines: &[String], x: u32, y: u32) -> bool {
     (bitmap[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
 }
 
-fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
-    let (width, height) = size(scale);
-    let bytes = colours[0].len();
+fn painted(
+    lines: &[String],
+    scale: u32,
+    cell: (u32, u32),
+    palette: [&[u8]; 3],
+    dim_rows: u32,
+    mask: Option<&[u8]>,
+    pitch: usize,
+) -> Vec<u8> {
+    let (width, height) = box_size(scale, cell);
+    let bytes = palette[0].len();
     let mut out = vec![0; pitch * height as usize];
-    for y in 0..height / scale {
+    let foreground = |y: u32| {
+        let line = y.saturating_sub(RIM) / cell.1;
+        1 + usize::from((dim_rows & (1 << line)) != 0)
+    };
+    if let Some(mask) = mask {
+        for (y, (row, pixels)) in out.chunks_exact_mut(pitch).zip(mask.chunks_exact(width as usize)).enumerate() {
+            let ink = palette[foreground(y as u32 / scale)];
+            for (dst, &pixel) in row.chunks_exact_mut(bytes).zip(pixels) {
+                dst.copy_from_slice(if pixel == 0 { palette[0] } else { ink });
+            }
+        }
+        return out;
+    }
+    // With the menu closed, only the top-left frame-rate line is copied.
+    let shown_height = (2 * RIM + CELL.1 * lines.len() as u32).min(height / scale);
+    for y in 0..shown_height {
         let top = pitch * (y * scale) as usize;
         for x in 0..width / scale {
-            let colour = colours[usize::from(lit(lines, x, y))];
+            let colour = palette[if lit(lines, x, y) { foreground(y) } else { 0 }];
             for i in 0..scale {
                 let at = top + (x * scale + i) as usize * bytes;
                 out[at..at + bytes].copy_from_slice(colour);
@@ -941,6 +987,7 @@ fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> V
 struct Buffers {
     format: DXGI_FORMAT,
     scale: u32,
+    cell: (u32, u32),
     pitch: u32,
     uploads: Vec<(ID3D12Resource, *mut u8)>,
     card: ID3D12Resource,
@@ -955,8 +1002,8 @@ struct Buffers {
 unsafe impl Send for Buffers {}
 
 impl Buffers {
-    fn new(host: &Host, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
-        let (width, height) = size(scale);
+    fn new(host: &Host, format: DXGI_FORMAT, scale: u32, cell: (u32, u32)) -> Option<Buffers> {
+        let (width, height) = box_size(scale, cell);
         let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
         let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
@@ -978,12 +1025,17 @@ impl Buffers {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
                 .ok()?;
         }
-        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, used: false })
+        Some(Buffers { format, scale, cell, pitch, uploads, card: card?, turn: 0, fresh: false, used: false })
     }
 
-    fn write(&mut self, lines: &[String]) {
-        let Some(colours) = colours(self.format) else { return };
-        let picture = painted(lines, self.scale, colours, self.pitch as usize);
+    fn write(&mut self, lines: &[String], dim_rows: u32, mask: Option<&[u8]>) {
+        let Some([background, foreground]) = colours(self.format) else { return };
+        let dim: &[u8] = match self.format {
+            DXGI_FORMAT_R10G10B10A2_UNORM => &[0x00, 0x02, 0x08, 0xe0],
+            DXGI_FORMAT_R16G16B16A16_FLOAT => &[0, 0x38, 0, 0x38, 0, 0x38, 0, 0x3c],
+            _ => &[0x88, 0x88, 0x88, 0xff],
+        };
+        let picture = painted(lines, self.scale, self.cell, [background, foreground, dim], dim_rows, mask, self.pitch as usize);
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read frames ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
@@ -993,6 +1045,8 @@ impl Buffers {
 
 /// The menu of a presenter.
 pub(super) struct Menu {
+    locale: Locale,
+    lock_upscaling: bool,
     /// The values chosen, by item (as at start until changed).
     values: Vec<String>,
     /// The values at start, then at the last save: [`Menu::save`] writes what differs.
@@ -1008,7 +1062,7 @@ pub(super) struct Menu {
     buffers: Option<Buffers>,
     failed: bool,
     /// The picture the failed buffers were for: a change of it tries again.
-    failed_at: Option<(DXGI_FORMAT, u32)>,
+    failed_at: Option<(DXGI_FORMAT, u32, (u32, u32))>,
     /// The saves in `Saves` that can be imported (read when the menu opens), and the line
     /// picked in their list (`imports.len()`: the line back), shown while `picking`.
     imports: Vec<String>,
@@ -1042,7 +1096,7 @@ impl Menu {
                 }
             })
             .collect();
-        Menu { started: values.clone(), launched: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None }
+        Menu { locale: Locale::system(), lock_upscaling: LOCK_UPSCALING_CONTROLS, started: values.clone(), launched: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None }
     }
 
     fn open() -> bool {
@@ -1111,6 +1165,25 @@ impl Menu {
         }
     }
 
+    fn locked(&self, var: &str) -> bool {
+        // Series S resolution also changes DLSS. The frame-generation switch
+        // can activate the configured backend, including DLSS.
+        self.lock_upscaling && matches!(var, DLSS | DLSS_MODEL | FRAMEGEN | FG_TYPE | MFG | FORCE_MFG | S_RES)
+    }
+
+    fn dimmed_rows(&self) -> u32 {
+        if self.picking || self.binds.is_some() {
+            return 0;
+        }
+        self.main_visible_rows().into_iter().enumerate().fold(0, |rows, (slot, index)| {
+            if ITEMS.get(index).is_some_and(|item| self.locked(item.var)) {
+                rows | (1 << (3 + slot))
+            } else {
+                rows
+            }
+        })
+    }
+
     fn lines(&self) -> Vec<String> {
         self.lines_with_streamline(std::env::var_os("VICTORY_STREAMLINE_DIR").is_some())
     }
@@ -1129,24 +1202,35 @@ impl Menu {
             crate::SettingsPadMode::MenuOnly => ("SETTINGS       F1/ESC OR B/CIRCLE CLOSES", pad_help),
             crate::SettingsPadMode::Off => ("SETTINGS                       F1 OR ESC CLOSES", "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT"),
         };
-        let mut out = vec![title.to_owned(), help.to_owned(), String::new()];
+        let mut out = vec![self.locale.text(title).to_owned(), self.locale.text(help).to_owned(), String::new()];
         for row in visible {
             let cursor = if row == self.at { '>' } else { ' ' };
             let line = if let Some(item) = ITEMS.get(row) {
                 let value = &self.values[row];
                 let shown = shown_value(item, value);
-                let mark = if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
-                format!("{cursor} {:<27} < {shown} >{mark}", item.label)
+                let shown = self.locale.text(&shown);
+                let label = self.locale.text(item.label);
+                let pad = " ".repeat(27usize.saturating_sub(columns(label)));
+                if self.locked(item.var) {
+                    format!("{cursor} {label}{pad}   {shown} [{}]", self.locale.text("LOCKED"))
+                } else {
+                    let changed = if *value != self.started[row] { " *" } else { "" };
+                    let live = self.locale.text(if live(item) { "LIVE" } else { "" });
+                    let spacing = if changed.is_empty() && !live.is_empty() { " " } else { "" };
+                    format!("{cursor} {label}{pad} < {shown} >{changed}{spacing}{live}")
+                }
             } else {
-                format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
+                format!("{cursor} {}", self.locale.text(ACTIONS[row - ITEMS.len()]))
             };
-            out.push(line.chars().take(COLUMNS as usize).collect());
+            out.push(clip(&line, COLUMNS as usize).to_owned());
         }
         while out.len() < 3 + ROWS {
             out.push(String::new());
         }
         out.push(String::new());
-        let about = if self.at == ITEMS.len() + PRELOAD {
+        let about = if ITEMS.get(self.at).is_some_and(|item| self.locked(item.var)) {
+            [LOCKED_HELP, "", ""]
+        } else if self.at == ITEMS.len() + PRELOAD {
             ABOUT_PRELOAD
         } else if self.at == ITEMS.len() + CLEAR {
             ABOUT_CLEAR
@@ -1184,15 +1268,20 @@ impl Menu {
         } else {
             ITEMS.get(self.at).map_or([""; 3], |i| about_item(i.var))
         };
-        out.extend(about.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
+        out.extend(self.locale.help(about).map(str::to_owned));
+        out.push(self.display_note("* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE"));
         out.push(REPO.to_owned());
         out
     }
 
+    fn display_note(&self, default: &str) -> String {
+        let note = self.locale.note(if self.note.is_empty() { default } else { &self.note });
+        clip(&note, COLUMNS as usize).to_owned()
+    }
+
     /// The list KEY BINDINGS opens, in the box's lines.
     fn bind_lines(&self, b: &binds::Binds) -> Vec<String> {
-        let mut out = vec![BINDS_TITLE.to_owned(), BINDS_HELP.to_owned(), String::new()];
+        let mut out = vec![self.locale.text(BINDS_TITLE).to_owned(), self.locale.text(BINDS_HELP).to_owned(), String::new()];
         let total = binds::ROWS.len() + 1;
         let first = b.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         for row in first..(first + ROWS).min(total) {
@@ -1200,18 +1289,20 @@ impl Menu {
             let line = match binds::ROWS.get(row) {
                 Some((name, label)) => {
                     let value = b.value(name);
-                    format!("{cursor} {label:<27} {}", if value.is_empty() { "NONE" } else { &value })
+                    let label = self.locale.text(label);
+                    let pad = " ".repeat(27usize.saturating_sub(columns(label)));
+                    format!("{cursor} {label}{pad} {}", self.locale.text(if value.is_empty() { "NONE" } else { &value }))
                 }
-                None => format!("{cursor} {BINDS_BACK}"),
+                None => format!("{cursor} {}", self.locale.text(BINDS_BACK)),
             };
-            out.push(line.chars().take(COLUMNS as usize).collect());
+            out.push(clip(&line, COLUMNS as usize).to_owned());
         }
         while out.len() < 3 + ROWS {
             out.push(String::new());
         }
         out.push(String::new());
-        out.extend(ABOUT_BINDS.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
+        out.extend(self.locale.help(ABOUT_BINDS).map(str::to_owned));
+        out.push(self.display_note("* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE"));
         out.push(REPO.to_owned());
         out
     }
@@ -1242,22 +1333,22 @@ impl Menu {
         } else {
             (PICK_TITLE, PICK_HELP)
         };
-        let mut out = vec![title.to_owned(), help.to_owned(), String::new()];
+        let mut out = vec![self.locale.text(title).to_owned(), self.locale.text(help).to_owned(), String::new()];
         if self.imports.is_empty() {
-            out.push(PICK_NONE.to_owned());
+            out.push(self.locale.text(PICK_NONE).to_owned());
         }
         let (_, visible) = self.pick_visible_layout();
         for row in visible {
             let cursor = if row == self.import_at { '>' } else { ' ' };
-            let name = self.imports.get(row).map_or_else(|| PICK_BACK.to_owned(), |n| shown_name(n));
-            out.push(format!("{cursor} {name}").chars().take(COLUMNS as usize).collect());
+            let name = self.imports.get(row).map_or_else(|| self.locale.text(PICK_BACK).to_owned(), |n| shown_name(n));
+            out.push(clip(&format!("{cursor} {name}"), COLUMNS as usize).to_owned());
         }
         while out.len() < 3 + ROWS {
             out.push(String::new());
         }
         out.push(String::new());
-        out.extend(ABOUT_PICK.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { format!("{} IN SAVES", self.imports.len()) } else { self.note.clone() });
+        out.extend(self.locale.help(ABOUT_PICK).map(str::to_owned));
+        out.push(self.display_note(&format!("{} IN SAVES", self.imports.len())));
         out.push(REPO.to_owned());
         out
     }
@@ -1286,7 +1377,9 @@ impl Menu {
         if item.var == FRAMEGEN && !live(item) && !matches!(self.values[i].as_str(), "" | "0") {
             "RESTART REQUIRED TO ENABLE FRAME GENERATION".clone_into(&mut self.note);
         }
-        self.match_series_s(item.var);
+        if !self.lock_upscaling {
+            self.match_series_s(item.var);
+        }
     }
 
     /// On Series S the scene's size and DLSS's mode are one choice: a change of either
@@ -1598,6 +1691,10 @@ impl Menu {
     /// Changes a setting and saves it at once: many players changed settings and closed the
     /// menu without the save lines, and lost them. The save lines stay (and restart, preload).
     fn change_and_save(&mut self, i: usize, step: isize) {
+        if self.locked(ITEMS[i].var) {
+            self.note.clear();
+            return;
+        }
         self.change(i, step);
         if self.save() && live(&ITEMS[i]) {
             self.note = "SAVED. ON NOW".to_owned();
@@ -1647,7 +1744,7 @@ impl Menu {
     /// Maps swap-chain coordinates `(bx, by)` to the hit row and character column.
     fn hit_test(&self, pos: (u32, u32)) -> Option<BoxHit> {
         let (start_line, visible) = self.visible_layout();
-        hit_test_menu_box(pos, self.backbuffer, start_line, &visible)
+        hit_test_with_cell(pos, self.backbuffer, start_line, &visible, self.locale.cell(self.backbuffer))
     }
 
     /// Updates hover selection only when the cursor actually moved (`!= last_cursor`).
@@ -1790,7 +1887,7 @@ impl Menu {
                     None => BINDS_OFF.clone_into(&mut self.note),
                 }
             } else {
-                self.change_and_save(hit.row, setting_step(hit.row, hit.col));
+                self.change_and_save(hit.row, setting_step(hit.row, hit.col, self.locale));
             }
         } else {
             self.at = hit.row;
@@ -1993,9 +2090,11 @@ impl Menu {
         // failure does not take the menu and the frame-rate line away for
         // the run.
         let scale = (height / 540).max(1);
-        if self.failed && self.failed_at == Some((format, scale)) {
         self.backbuffer = (width, height);
         self.scale = scale;
+        let cell = self.locale.cell((width, height));
+        let layout = (format, scale, cell);
+        if self.failed && self.failed_at == Some(layout) {
             return;
         }
         // Closed: the frame-rate line in the top left corner, if it is wanted and there is a rate.
@@ -2007,11 +2106,12 @@ impl Menu {
         // Our own copies are not part of a recorded frame (the recorder is in diagnostics builds).
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+        let dimensions = box_size(scale, cell);
+        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale, b.cell) != layout) {
             std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, format, scale);
+            self.buffers = Buffers::new(host, format, scale, cell);
             self.failed = self.buffers.is_none();
-            self.failed_at = self.failed.then_some((format, scale));
+            self.failed_at = self.failed.then_some(layout);
             self.changed = true;
         }
         if self.painted != line {
@@ -2019,15 +2119,26 @@ impl Menu {
             self.changed = true;
         }
         let lines = if self.changed { Some(line.as_ref().map_or_else(|| self.lines(), |l| vec![l.clone()])) } else { None };
+        let dim_rows = if open && lines.is_some() { self.dimmed_rows() } else { 0 };
+        let mask = if open && self.locale == Locale::Chinese && let Some(lines) = &lines {
+            let Some(mask) = raster::text_mask(lines, dimensions, cell, scale) else {
+                tracing::warn!("settings menu: Chinese system font unavailable, using English");
+                self.locale = Locale::English;
+                return;
+            };
+            Some(mask)
+        } else {
+            None
+        };
         let Some(buffers) = &mut self.buffers else { return };
         if let Some(lines) = lines {
             self.changed = false;
-            buffers.write(&lines);
+            buffers.write(&lines, dim_rows, mask.as_deref());
         }
         // The whole box in the middle, or of it the first line's part in the corner.
         let (w, h) = match &line {
             Some(l) => ((l.len() as u32 * CELL.0 + 2 * RIM) * scale, (CELL.1 + 2 * RIM) * scale),
-            None => size(scale),
+            None => dimensions,
         };
         let (w, h) = (w.min(width), h.min(height));
         let (x, y) = if line.is_some() { (0, 0) } else { ((width - w) / 2, (height - h) / 2) };
@@ -2047,7 +2158,7 @@ impl Menu {
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                         Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: size(scale).0, Height: size(scale).1, Depth: 1, RowPitch: buffers.pitch },
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: dimensions.0, Height: dimensions.1, Depth: 1, RowPitch: buffers.pitch },
                     },
                 },
             };
@@ -2296,6 +2407,7 @@ mod tests {
         let mut values = started.clone();
         values[0] = "1".to_owned();
         Menu {
+            locale: Locale::English, lock_upscaling: false,
             launched: started.clone(), started, values, at: 0, note: String::new(), changed: true, painted: None,
             buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false,
             binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None,
@@ -2393,7 +2505,7 @@ mod tests {
         }
         let row = ITEMS.iter().position(|i| i.var == "VICTORY_SHADOW_LIFT").unwrap();
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        let mut menu = Menu { started: values.clone(), launched: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
+        let mut menu = Menu { locale: Locale::English, lock_upscaling: false,  started: values.clone(), launched: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
         assert_eq!(shown_value(&ITEMS[row], ""), "0% (OFF)");
         assert!(live(&ITEMS[row]));
         for percent in 1..=10 {
@@ -2506,7 +2618,7 @@ mod tests {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
+        let mut menu = Menu { locale: Locale::English, lock_upscaling: false,  values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
@@ -2553,7 +2665,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
+        let mut menu = Menu { locale: Locale::English, lock_upscaling: false,  values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
         menu.started = menu.values.clone();
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
@@ -2568,7 +2680,7 @@ mod tests {
 
     #[test]
     fn the_link_is_always_right_under_the_note() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
+        let mut menu = Menu { locale: Locale::English, lock_upscaling: false,  values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
         menu.started = menu.values.clone();
         for note in ["", "SAVED"] {
             menu.note = note.to_owned();
@@ -2670,7 +2782,7 @@ mod tests {
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
+        let mut menu = Menu { locale: Locale::English, lock_upscaling: false,  values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
@@ -2734,7 +2846,7 @@ mod tests {
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), backbuffer: (0, 0), scale: 1, last_cursor: None };
+        let mut menu = Menu { locale: Locale::English, lock_upscaling: false,  values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), backbuffer: (0, 0), scale: 1, last_cursor: None };
         menu.started = menu.values.clone();
         let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, BINDS_LOST, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
@@ -2784,7 +2896,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
+        let mut menu = Menu { locale: Locale::English, lock_upscaling: false,  values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
@@ -2797,7 +2909,7 @@ mod tests {
 
     #[test]
     fn a_value_set_by_hand_stays_in_the_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
+        let mut menu = Menu { locale: Locale::English, lock_upscaling: false,  values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
         let ambient = ITEMS.iter().position(|i| i.var == "VICTORY_AMBIENT").expect("in the menu");
         let listed = ITEMS[ambient].values;
         for own in ["1.5", "constant:0.25"] {
@@ -2843,7 +2955,7 @@ mod tests {
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Jason's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: names, import_at: 0, picking: true, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
+        let mut menu = Menu { locale: Locale::English, lock_upscaling: false,  values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: names, import_at: 0, picking: true, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
             let lines = menu.lines();
@@ -2888,6 +3000,7 @@ mod tests {
     fn blank_menu() -> Menu {
         let values: Vec<String> = ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect();
         Menu {
+            locale: Locale::English, lock_upscaling: false,
             started: values.clone(),
             launched: values.clone(),
             values,
@@ -2905,6 +3018,83 @@ mod tests {
             backbuffer: (1920, 1080),
             scale: 2,
             last_cursor: None,
+        }
+    }
+
+    #[test]
+    fn f1_language_follows_the_windows_display_language() {
+        assert_eq!(Locale::from_language(0x0804), Locale::Chinese); // zh-CN
+        assert_eq!(Locale::from_language(0x0404), Locale::Chinese); // zh-TW
+        assert_eq!(Locale::from_language(0x0409), Locale::English); // en-US
+        assert_eq!(Locale::from_language(0x0411), Locale::English); // ja-JP
+        assert_eq!(Locale::from_language(0x0407), Locale::English); // de-DE
+
+        let mut menu = blank_menu();
+        menu.locale = Locale::Chinese;
+        assert!(menu.lines()[0].starts_with("设置"));
+        for (i, item) in ITEMS.iter().enumerate() {
+            assert_ne!(Locale::Chinese.help(about_item(item.var)), about_item(item.var), "{}", item.label);
+            menu.at = i;
+            for line in menu.lines() {
+                assert!(columns(&line) <= COLUMNS as usize, "{line}");
+            }
+        }
+        assert_eq!(clip("设置abc", 3), "设");
+        let screen = (1280, 720);
+        let cell = menu.locale.cell(screen);
+        let (width, height) = box_size(1, cell);
+        let first_row = ((screen.0 - width) / 2 + RIM, (screen.1 - height) / 2 + RIM + 3 * cell.1);
+        assert_eq!(hit_test_with_cell(first_row, screen, 3, &[0], cell), Some(BoxHit { row: 0, col: 0 }));
+        let small = (640, 360);
+        assert!(box_size(1, menu.locale.cell(small)).1 <= small.1);
+        menu.picking = true;
+        assert!(menu.lines()[0].starts_with("导入存档"));
+    }
+
+    #[test]
+    fn locked_graphics_settings_are_dimmed_and_cannot_be_changed_from_the_menu() {
+        let mut menu = blank_menu();
+        menu.lock_upscaling = true;
+        let at = |var| ITEMS.iter().position(|item| item.var == var).unwrap();
+        let dlss = at(DLSS);
+        let before = menu.values.clone();
+        let slot = menu.main_visible_rows().iter().position(|&r| r == dlss).unwrap();
+        assert!(menu.lines()[3 + slot].contains("[LOCKED]"));
+        assert_ne!(menu.dimmed_rows() & (1 << (3 + slot)), 0);
+        let (width, _) = box_size(1, CELL);
+        let pixels = painted(&menu.lines(), 1, CELL, [&[0], &[255], &[136]], menu.dimmed_rows(), None, width as usize);
+        let start = ((RIM + (3 + slot as u32) * CELL.1) * width) as usize;
+        let row = &pixels[start..start + (CELL.1 * width) as usize];
+        assert!(row.contains(&136));
+        assert!(!row.contains(&255));
+        for var in [DLSS, DLSS_MODEL, FRAMEGEN, FG_TYPE, MFG, FORCE_MFG, S_RES] {
+            menu.change_and_save(at(var), 1);
+        }
+        menu.handle_left_click(Some(BoxHit { row: dlss, col: 35 }));
+        assert_eq!(menu.values, before);
+        assert_eq!(&menu.lines()[3 + ROWS + 1], LOCKED_HELP);
+
+        // Switching consoles must not overwrite a locked saved DLSS value.
+        "dlaa".clone_into(&mut menu.values[dlss]);
+        menu.change(at(CONSOLE), 1);
+        assert_eq!(menu.value(CONSOLE), "series-s");
+        assert_eq!(menu.value(DLSS), "dlaa");
+    }
+
+    #[test]
+    fn chinese_menu_rasterises_on_a_chinese_windows_installation() {
+        if Locale::system() != Locale::Chinese {
+            return;
+        }
+        let mut menu = blank_menu();
+        menu.locale = Locale::Chinese;
+        menu.lock_upscaling = true;
+        for scale in [1, 2] {
+            let cell = menu.locale.cell((1280 * scale, 720 * scale));
+            let (width, height) = box_size(scale, cell);
+            let mask = raster::text_mask(&menu.lines(), (width, height), cell, scale).expect("Chinese system font");
+            let title = &mask[..((RIM + cell.1) * scale * width) as usize];
+            assert!(title.contains(&1), "the Chinese title must have visible pixels");
         }
     }
 
