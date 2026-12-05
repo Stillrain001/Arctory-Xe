@@ -105,10 +105,11 @@ or worked around it, measured, and carried the lesson forward.
 
 ### Base and history
 
-`main` descends from the upstream development line; because upstream was taken
-down, its history was cut at a shallow boundary and later repaired from the
-still-reachable forks (see git history). `old` keeps the original import
-snapshot. Work that is not yet on `main` lives on `checkpoint/*` and `codex/*`.
+The current source derives from VIctory and the NVIDIA fork, with Arctory-Xe
+changes. The published `main` history starts with the upstream source
+baseline and preserves the Arctory-Xe development commits in order. The previous development history
+is preserved in a separate archive. Work in progress is kept on `checkpoint/*`
+and `codex/*` branches.
 
 ## How we ran it (reproduction)
 
