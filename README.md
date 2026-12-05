@@ -1,5 +1,31 @@
 # VIctory on NVIDIA
 
+## Repository status (2026-12-05)
+
+This repository (`Stillrain001/Arctory-Xe`) is the **independent continuation** of
+the project. The original upstream `trustno1-coder/VIctory-NVIDIA` was taken down
+by a DMCA notice (2026-12-01) and is no longer reachable; its history is not a
+prerequisite. This repo keeps `main` (development line), `old` (the import
+snapshot, preserved untouched) and `checkpoint/*`.
+
+### Launch and diagnostics baseline (shared)
+
+- Start with the diagnostics on: `VICTORY_FPS_LINE=1` and `VICTORY_ADVISOR=1`
+  (the top overlay reports `N draws skipped / cannot be converted`).
+- Fixed game profile: Series S, DLSS off, frame generation off, 30 FPS cap.
+- Starting save: a fresh copy of the clean checkpoint, never the live
+  `%LOCALAPPDATA%\Arctory-Xe` data.
+- Shader cache: one shared, content-addressed cache; do not copy it per run.
+
+### Known hardware limit: Intel Arc has no `barycentrics`
+
+Arc reports `BarycentricsSupported=false`; 4,870 shaders read barycentric
+weights, so their pipelines are refused unless the fallback path is used
+(`VICTORY_PS_INTERP=attr`, experimentally `VICTORY_BARY_REBUILT=1`). The rebuilt
+path needs VS/mesh and every intermediate stage to emit the same attribute;
+leave it off unless that chain is verified, or the device can be removed.
+Translator output is keyed by host capability, so caches stay valid per GPU.
+
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
 > bar of File Explorer for the default paths below. With `VICTORY_HOME` set,
