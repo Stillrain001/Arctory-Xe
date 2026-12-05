@@ -44,9 +44,12 @@ Start every report run with the diagnostics on: `VICTORY_FPS_LINE=1` and
 
 | GPU | Status |
 | --- | --- |
-| NVIDIA RTX (40/50) | primary target; DLSS SR/FG through Streamline |
-| Intel Arc (A770 and similar) | runs; **no `barycentrics`** — see below |
-| AMD RDNA | experimental (community forks exist) |
+| Intel Arc (A770 and similar) | **the supported target** — developed and verified here |
+| NVIDIA RTX / AMD RDNA | **not supported by this line** (upstream was NVIDIA-targeted; we run Arc) |
+
+This line is built around Intel Arc: the launch discipline, the shader fallback
+and the memory measurements below are Arc results. Other cards may boot from
+the same code, but they are not a supported configuration here.
 
 **Intel Arc and `barycentrics`.** Arc reports `BarycentricsSupported=false`.
 About **4,870** shaders read barycentric weights; their pipelines are refused by
@@ -106,6 +109,56 @@ or worked around it, measured, and carried the lesson forward.
 down, its history was cut at a shallow boundary and later repaired from the
 still-reachable forks (see git history). `old` keeps the original import
 snapshot. Work that is not yet on `main` lives on `checkpoint/*` and `codex/*`.
+
+## How we ran it (reproduction)
+
+Every number in this repository comes from the same harness, so two people get
+the same measurement.
+
+**Environment**: Windows 11, Intel Arc A770; title `game_scarlett_master.exe`
+v1.0.2.1, Series S profile, DLSS off, frame generation off, 30 FPS cap.
+
+**Isolation**: each run gets its own `VICTORY_HOME` / `VICTORY_CACHE_DIR` /
+`VICTORY_DATA_DIR`. The shader cache is a *shared* content-addressed tree
+(junction-mounted), and the save starts from a clean checkpoint copy — never the
+live `%LOCALAPPDATA%\Arctory-Xe` data.
+
+**Collected per run**:
+
+- `sampler-qpc.jsonl` (~1 Hz): private bytes, working set, system commit/limit,
+  available physical, **pages in/out**;
+- `monitor.jsonl`: process private/working set + window title (fps, ms/frame,
+  draws/frame);
+- `logs\victory.log`: `procmem` (console/host/images/mapped), `memory now`
+  (DXGI local/budget), `compilemem`, pipeline refusals;
+- `vminfo.jsonl`: address-space census via `VirtualQueryEx`
+  (type/protection/size buckets, top regions);
+- optionally ETW (`VirtualAllocation` + `HardFaults`) for allocation churn.
+
+**Representative results** (same scene, same cache start, 240 s):
+
+| Run | Private peak | DXGI local | PagesIn peak | Outcome |
+|---|---|---|---|---|
+| baseline (terrain) | ~21.8 GiB | 11.3 / 13.1 GiB (86%) | 78 k/s | device removed @ ~120–135 s |
+| `VICTORY_MEMORY_CARD_MB=1024` | ~21.5 GiB | 11.5 / 13.5 GiB (85%) | — | **ran the full 240 s, no DRED** |
+| `VICTORY_CARD_BUFFERS=0` | **~51 GiB** | — | — | system commit 85.6/85.7 GiB → crash @165 s |
+
+Further measured findings: the layer's private commit peaks at ~19–22 GiB and
+the unexplained remainder (~10–12 GiB) is resource/pool churn — an ETW capture
+showed ~100 GiB of virtual-address alloc/free in 2 minutes with ~580k page
+faults; and **376 pipelines are refused on Arc** because they need
+`barycentrics` (4,870 shaders use them), which is why some glass/decal/prop
+draws are skipped unless the fallback above is enabled.
+
+Reproduce with:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\run-staged-test.ps1 `
+  -Batch card_mb1024 -MaxSeconds 240
+```
+
+(one batch = one variable at a time; scripts and per-run evidence are kept
+outside this repository together with the numbered reports.)
 
 ## Where it stands
 
