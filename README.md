@@ -1,5 +1,11 @@
 # Arctory-Xe
 
+> **Project Status: Active Development**
+>
+> Arctory-Xe is still actively under development. The project has not been abandoned.
+>
+> Contributions, technical discussions, testing, and collaboration are welcome. If you're interested in helping improve Xbox-to-PC compatibility, feel free to open an issue or start a discussion.
+
 A Windows host for the Xbox Series build of the game: the title's D3D12 work is
 translated and run on a PC GPU. Derived from [VIctory](https://github.com/Marvisak/VIctory)
 by Marvisak; the AMD-side fixes this tree carries came through
